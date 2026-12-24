@@ -1,0 +1,960 @@
+package com.example.browser
+
+import android.net.Uri
+import com.example.vlc.VlcCastEngine
+import java.net.URLDecoder
+import java.util.Locale
+
+/**
+ * Classifies, filters out ads/junk/segments, parses manifest metadata, and ranks
+ * video URLs discovered in the built-in browser.
+ */
+object VideoStreamExtractor {
+
+    private val PLAYLIST_EXTENSIONS = setOf("m3u8", "m3u", "mpd", "ism", "isml")
+    private val SEGMENT_EXTENSIONS = setOf("m4s", "cmfv", "cmfa")
+    private val AUDIO_ONLY_EXTENSIONS = setOf("aac", "m4a", "mp3", "opus", "flac", "wav", "weba")
+    private val STATIC_NEVER_STREAM_EXTENSIONS = setOf(
+        "woff", "woff2", "ttf", "otf", "eot", "svg", "ico", "map", "wasm"
+    )
+    private val IGNORED_EXTENSIONS = setOf(
+        "js", "mjs", "css", "png", "jpg", "jpeg", "gif", "webp", "svg", "ico",
+        "woff", "woff2", "ttf", "otf", "eot", "html", "htm", "php", "xml",
+        "json", "map", "txt", "vtt", "srt", "ass", "ssa", "wasm", "avif"
+    )
+    private val DISGUISABLE_EXTENSIONS = setOf(
+        "txt", "php", "json", "xml", "png", "jpg", "jpeg", "webp", "gif", "bin", "dat", "aspx", "jsp", "cgi"
+    )
+
+    // Analytics, telemetry, captcha, fonts, and ad networks that never host the main video
+    private val JUNK_HOST_SUBSTRINGS = listOf(
+        "google-analytics.",
+        "googletagmanager.",
+        "googlesyndication.",
+        "doubleclick.",
+        "googleadservices.",
+        "imasdk.googleapis.",
+        "adservice.google.",
+        "facebook.net",
+        "connect.facebook.",
+        "fonts.googleapis.",
+        "fonts.gstatic.",
+        "cloudflareinsights.",
+        "histats.",
+        "statcounter.",
+        "hotjar.",
+        "clarity.ms",
+        "sentry.io",
+        "datadoghq.",
+        "adnxs.",
+        "pubmatic.",
+        "criteo.",
+        "taboola.",
+        "outbrain.",
+        "mgid.",
+        "popads.",
+        "popcash.",
+        "propellerads.",
+        "exoclick.",
+        "juicyads.",
+        "trafficjunky.",
+        "adsterra.",
+        "hilltopads.",
+        "monetag.",
+        "clickadu.",
+        "syndication.",
+        "rubiconproject.",
+        "openx.net",
+        "casalemedia.",
+        "smartadserver.",
+        "adroll.",
+        "spotxchange.",
+        "springserve.",
+        "innovid.",
+        "moatads.",
+        "scorecardresearch.",
+        "quantserve.",
+        "demdex.",
+        "omtrdc.",
+        "recaptcha.",
+        "hcaptcha.",
+        "challenges.cloudflare."
+    )
+
+    private val JUNK_PATH_REGEX = Regex(
+        """(/(ads?|adserver|advert|banners?|vast|vpaid|ima3|preroll|pre[-_]?roll|midroll|postroll|tracking|tracker|track|analytics|telemetry|beacon|pixel|stat|stats|metrics|heartbeat|ping|collect|log|logs|cdn-cgi|favicon|captcha|recaptcha|emoji|stickers?|avatars?|icons?|logos?|loaders?|spinners?|blank|spacer|dummy|silence|silent|watermark|storyboard|sprites?|thumbnails?|thumbs?|hover[_-]?preview|preview[_-]?clip|teaser)([/?#._-]|$)|1x1\.(mp4|gif|png|webm)|no[_-]?video|placeholder\.(mp4|webm))""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val AUDIO_OR_SUB_PLAYLIST_REGEX = Regex(
+        """(tracks-a\d+|audio[_-]?only|[_/-]audio([._/-]|$)|subtitles?|webvtt|[_/-]vtt([._/-]|$)|captions?|iframes?\.m3u8|thumbnails?\.m3u8|trickplay)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CHILD_VARIANT_REGEX = Regex(
+        """(chunklist|tracks-v\d+a?\d*/|/(240|360|480|540|720|1080)p?[-_]|[_-](240|360|480|540|720|1080)p\.(m3u8|mpd)|/mono\.m3u8|/variant\d*|/bw\d+|/bitrate)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SEGMENT_NAME_REGEX = Regex(
+        """(^|[/_.-])(seg(ment)?|chunk|frag(ment)?|part|media|hls)[_.-]?\d+($|[/_.-])|\binit\.(mp4|m4s)\b|^\d{5,}\.(ts|m2ts|m4s)$|\d{2}-\d{4,}\.ts$|\d{9,}[_-]\d+\.ts$|\bsq=\d+\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val EXTENSION_IN_PATH_REGEX = Regex(
+        """\.(m3u8|m3u|mpd|ism|isml|mp4|m4v|mkv|avi|mov|webm|wmv|flv|f4v|ts|mts|m2ts|mpegts|vob|divx|ogv|ogg|3gp|3g2|asf|mpeg|mpg|mxf|rm|rmvb|fmp4|m4s)(?:$|[/?#&;,]|%3f|%26|%23)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PLAYLIST_HINT_REGEX = Regex(
+        """/(master|playlist|index|manifest|stream|hls|dash|live)(\.(m3u8|m3u|mpd|ism|txt))?($|[/?#&])|/ism/manifest""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PROBE_HINT_REGEX = Regex(
+        """(m3u8|m3u|mpd|hls|dash|ism|manifest|playlist|chunklist|mono|master|livestream|live/|/live|/stream|stream\?|wmsauthsign|hdnts|md5=|expires=|token=|auth=|playback|get_stream|load-playlist|m2ts|mpegts|fmp4)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val EMBEDDED_URL_KEYS = listOf(
+        "url", "src", "file", "stream", "source", "link", "m3u8", "hls", "mpd", "manifest", "play", "v"
+    )
+
+    private val PLACEHOLDER_CHARS = setOf('{', '}', '$', '*')
+
+    private const val MIN_REAL_VIDEO_BYTES = 60_000L
+
+    fun inspect(
+        rawUrl: String,
+        mimeType: String? = null,
+        pageTitle: String? = null,
+        referer: String? = null,
+        origin: String? = null,
+        userAgent: String? = null,
+        source: String = "Network",
+        forcePlaylist: Boolean = false,
+        forceMasterPlaylist: Boolean = false,
+        forcedExtension: String? = null,
+        verified: Boolean = false,
+        isLive: Boolean = false,
+        resolution: String? = null,
+        bandwidthKbps: Int? = null,
+        variantCount: Int = 0,
+        contentLengthBytes: Long? = null,
+        posterUrl: String? = null
+    ): DetectedStream? {
+        val cleanUrl = sanitizeCandidateUrl(rawUrl) ?: return null
+        // Skip template / placeholder URLs scraped out of JS library source code
+        if (cleanUrl.any { it in PLACEHOLDER_CHARS } ||
+            cleanUrl.contains("%s") ||
+            cleanUrl.contains("example.com", ignoreCase = true) ||
+            cleanUrl.contains("...", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        val uri = try {
+            Uri.parse(cleanUrl)
+        } catch (_: Exception) {
+            return null
+        }
+        val host = uri.host.orEmpty().lowercase(Locale.US)
+        if (host.isBlank() || host == "localhost" || host == "127.0.0.1") return null
+
+        // Hard drop known analytics/ad/captcha hosts
+        if (JUNK_HOST_SUBSTRINGS.any { host.contains(it) }) {
+            return null
+        }
+
+        val lowerMime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
+        val path = uri.encodedPath.orEmpty().lowercase(Locale.US)
+        val decodedUrl = safeDecode(cleanUrl)
+        val lastSeg = uri.lastPathSegment.orEmpty().lowercase(Locale.US)
+        val directExt = lastSeg.substringAfterLast('.', "")
+            .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
+            .orEmpty()
+
+        // Skip TypeScript / source files misread as MPEG-TS
+        if (directExt == "ts" && (lowerMime.contains("javascript") || lowerMime.startsWith("text/"))) {
+            return null
+        }
+        if (directExt in AUDIO_ONLY_EXTENSIONS && !forcePlaylist) {
+            return null
+        }
+
+        val hasPlaylistMime = lowerMime == "application/vnd.apple.mpegurl" ||
+            lowerMime == "application/x-mpegurl" ||
+            lowerMime == "audio/mpegurl" ||
+            lowerMime == "audio/x-mpegurl" ||
+            lowerMime == "application/dash+xml" ||
+            lowerMime == "application/vnd.ms-sstr+xml"
+
+        val hasVideoMime = lowerMime.startsWith("video/") || hasPlaylistMime
+
+        if (!forcePlaylist && !hasVideoMime && forcedExtension.isNullOrBlank() && directExt in IGNORED_EXTENSIONS) {
+            val embeddedExt = EXTENSION_IN_PATH_REGEX.find(decodedUrl)?.groupValues?.getOrNull(1)
+            if (embeddedExt.isNullOrBlank()) {
+                return null
+            }
+        }
+
+        val regexExt = (EXTENSION_IN_PATH_REGEX.find(cleanUrl) ?: EXTENSION_IN_PATH_REGEX.find(decodedUrl))
+            ?.groupValues?.getOrNull(1)
+            ?.lowercase(Locale.US).orEmpty()
+
+        val mimeExt = when (lowerMime) {
+            "application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl" -> "m3u8"
+            "application/dash+xml" -> "mpd"
+            "application/vnd.ms-sstr+xml" -> "ism"
+            "video/mp4", "video/x-m4v" -> "mp4"
+            "video/x-matroska" -> "mkv"
+            "video/webm" -> "webm"
+            "video/quicktime" -> "mov"
+            "video/x-msvideo" -> "avi"
+            "video/x-flv" -> "flv"
+            "video/mp2t", "video/vnd.dlna.mpeg-tts" -> "m2ts"
+            "video/mpeg" -> "mpg"
+            "video/3gpp" -> "3gp"
+            "video/x-ms-wmv", "video/x-ms-asf" -> "wmv"
+            else -> ""
+        }
+
+        val queryFormat = listOfNotNull(
+            uri.getQueryParameter("format"),
+            uri.getQueryParameter("ext"),
+            uri.getQueryParameter("type"),
+            uri.getQueryParameter("mime"),
+            uri.getQueryParameter("output")
+        ).firstNotNullOfOrNull { param ->
+            val p = param.lowercase(Locale.US)
+            when {
+                p.contains("m3u8") || p.contains("mpegurl") || p == "hls" -> "m3u8"
+                p.contains("mpd") || p.contains("dash") -> "mpd"
+                p.contains("m2ts") || p.contains("mpegts") -> "m2ts"
+                p.contains("mp4") -> "mp4"
+                p.contains("mkv") || p.contains("matroska") -> "mkv"
+                p.contains("webm") -> "webm"
+                p.contains("video/") -> p.substringAfter("video/").take(5)
+                else -> null
+            }
+        }.orEmpty()
+
+        val normalizedForcedExt = forcedExtension?.lowercase(Locale.US)?.trim().orEmpty()
+        val resolvedExt = when {
+            normalizedForcedExt.isNotBlank() -> normalizedForcedExt
+            directExt in PLAYLIST_EXTENSIONS || directExt in VlcCastEngine.ALL_VIDEO_EXTENSIONS || directExt in SEGMENT_EXTENSIONS -> directExt
+            regexExt.isNotBlank() -> if (regexExt == "mpegts") "m2ts" else regexExt
+            mimeExt.isNotBlank() -> mimeExt
+            queryFormat.isNotBlank() -> queryFormat
+            cleanUrl.contains("/ism/manifest", ignoreCase = true) -> "ism"
+            forcePlaylist -> "m3u8"
+            else -> ""
+        }
+
+        val isKnownVideoExt = resolvedExt in VlcCastEngine.ALL_VIDEO_EXTENSIONS ||
+            resolvedExt in PLAYLIST_EXTENSIONS ||
+            resolvedExt in SEGMENT_EXTENSIONS
+        val isSmoothManifest = cleanUrl.contains("/ism/manifest", ignoreCase = true)
+
+        if (!forcePlaylist && !isKnownVideoExt && !hasVideoMime && !isSmoothManifest && normalizedForcedExt.isBlank()) {
+            return null
+        }
+
+        if (!forcePlaylist && !hasPlaylistMime && (lowerMime.startsWith("image/") || lowerMime.startsWith("audio/"))) {
+            return null
+        }
+
+        val isPlaylist = forcePlaylist ||
+            resolvedExt in PLAYLIST_EXTENSIONS ||
+            isSmoothManifest ||
+            hasPlaylistMime
+
+        val isAudioOrSubOnly = isPlaylist && AUDIO_OR_SUB_PLAYLIST_REGEX.containsMatchIn(decodedUrl)
+        val isSegment = !isPlaylist && (
+            resolvedExt in SEGMENT_EXTENSIONS ||
+                ((resolvedExt == "ts" || resolvedExt == "m2ts" || resolvedExt == "mp4") &&
+                    SEGMENT_NAME_REGEX.containsMatchIn(lastSeg)) ||
+                ((resolvedExt == "ts" || resolvedExt == "m2ts") &&
+                    SEGMENT_NAME_REGEX.containsMatchIn(path)) ||
+                (cleanUrl.contains("sq=", ignoreCase = true) && (resolvedExt == "ts" || resolvedExt == "m4s"))
+            )
+
+        val isMasterPlaylist = forceMasterPlaylist ||
+            (isPlaylist && !isAudioOrSubOnly && path.contains("master"))
+        val isChildVariant = isPlaylist && !isMasterPlaylist &&
+            CHILD_VARIANT_REGEX.containsMatchIn(decodedUrl)
+
+        val isTinyDirectFile = !isPlaylist && !isSegment &&
+            contentLengthBytes != null && contentLengthBytes in 1L until MIN_REAL_VIDEO_BYTES
+        val matchesJunkPath = JUNK_PATH_REGEX.containsMatchIn(decodedUrl)
+        val isJunk = matchesJunkPath || isTinyDirectFile ||
+            (lowerMime.startsWith("text/html") && !forcePlaylist)
+
+        val inferredRes = resolution ?: inferResolutionFromUrl(decodedUrl)
+        val inferredLive = isLive || (isPlaylist && (
+            path.contains("/live") || path.contains("livestream") ||
+                decodedUrl.contains("live=1", ignoreCase = true)
+            ))
+
+        val score = computeScore(
+            isMasterPlaylist = isMasterPlaylist,
+            isPlaylist = isPlaylist,
+            isChildVariant = isChildVariant,
+            isAudioOrSubOnly = isAudioOrSubOnly,
+            isSegment = isSegment,
+            isJunk = isJunk,
+            verified = verified,
+            isKnownVideoExt = resolvedExt in VlcCastEngine.ALL_VIDEO_EXTENSIONS,
+            hasVideoMime = hasVideoMime,
+            hasAuthHeaders = !referer.isNullOrBlank() || !origin.isNullOrBlank(),
+            resolution = inferredRes,
+            contentLengthBytes = contentLengthBytes,
+            urlPath = path,
+            source = source
+        )
+
+        val title = buildTitle(uri, pageTitle, resolvedExt)
+        val needsTranscode = resolvedExt in VlcCastEngine.TRANSCODE_EXTENSIONS
+
+        return DetectedStream(
+            url = cleanUrl,
+            title = title,
+            extension = resolvedExt.ifBlank { if (isPlaylist) "m3u8" else "mp4" },
+            mimeType = lowerMime.takeIf { it.isNotBlank() },
+            source = source,
+            referer = referer?.takeIf { it.isNotBlank() },
+            origin = origin?.takeIf { it.isNotBlank() },
+            userAgent = userAgent?.takeIf { it.isNotBlank() },
+            isPlaylist = isPlaylist,
+            isMasterPlaylist = isMasterPlaylist,
+            isChildVariant = isChildVariant,
+            isAudioOrSubOnly = isAudioOrSubOnly,
+            isSegment = isSegment,
+            isJunk = isJunk,
+            isLive = inferredLive,
+            verified = verified,
+            resolution = inferredRes,
+            bandwidthKbps = bandwidthKbps,
+            variantCount = variantCount,
+            contentLengthBytes = contentLengthBytes,
+            posterUrl = sanitizeCandidateUrl(posterUrl.orEmpty()),
+            needsTranscode = needsTranscode,
+            priority = score
+        )
+    }
+
+    fun computeScore(
+        isMasterPlaylist: Boolean,
+        isPlaylist: Boolean,
+        isChildVariant: Boolean,
+        isAudioOrSubOnly: Boolean,
+        isSegment: Boolean,
+        isJunk: Boolean,
+        verified: Boolean,
+        isKnownVideoExt: Boolean,
+        hasVideoMime: Boolean,
+        hasAuthHeaders: Boolean,
+        resolution: String?,
+        contentLengthBytes: Long?,
+        urlPath: String,
+        source: String
+    ): Int {
+        if (isJunk) return -100
+        if (isSegment) return 5
+        if (isAudioOrSubOnly) return 12
+
+        var score = 40
+        if (isMasterPlaylist) score += 45
+        else if (isPlaylist) score += 28
+        else if (isKnownVideoExt) score += 16
+        else if (hasVideoMime) score += 10
+
+        if (verified) score += 22
+        if (source == "Manifest") score += 10
+        if (PLAYLIST_HINT_REGEX.containsMatchIn(urlPath)) score += 8
+        if (hasAuthHeaders) score += 6
+
+        when {
+            resolution == "4K" || resolution == "2160p" -> score += 16
+            resolution == "1440p" -> score += 14
+            resolution == "1080p" -> score += 12
+            resolution == "720p" -> score += 9
+            resolution == "540p" || resolution == "480p" -> score += 4
+        }
+
+        if (contentLengthBytes != null) {
+            when {
+                contentLengthBytes >= 20_000_000L -> score += 14
+                contentLengthBytes >= 2_000_000L -> score += 9
+                contentLengthBytes >= 500_000L -> score += 4
+            }
+        }
+
+        if (isChildVariant) score -= 24
+        if (source == "Resource" && !verified) score -= 8
+
+        return score.coerceIn(1, 150)
+    }
+
+    private fun inferResolutionFromUrl(url: String): String? {
+        val match = Regex("""\b(2160|1440|1080|720|540|480|360)p\b""", RegexOption.IGNORE_CASE)
+            .find(url)
+            ?.groupValues?.getOrNull(1)
+        return when (match) {
+            "2160" -> "4K"
+            null -> if (url.contains("4k", ignoreCase = true) && url.contains("stream", ignoreCase = true)) "4K" else null
+            else -> "${match}p"
+        }
+    }
+
+    fun extractEmbeddedStreamUrls(rawUrl: String): List<String> {
+        val uri = try {
+            Uri.parse(rawUrl)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val queryNames = try {
+            uri.queryParameterNames
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (queryNames.isEmpty()) return emptyList()
+
+        val found = mutableListOf<String>()
+        for (name in queryNames) {
+            if (name.lowercase(Locale.US) !in EMBEDDED_URL_KEYS) continue
+            val value = uri.getQueryParameter(name) ?: continue
+            val decoded = safeDecode(value)
+            if (decoded.startsWith("http://", ignoreCase = true) ||
+                decoded.startsWith("https://", ignoreCase = true)
+            ) {
+                found.add(decoded)
+            }
+        }
+        return found
+    }
+
+    fun shouldProbeInBackground(
+        rawUrl: String,
+        headers: Map<String, String>?,
+        pageUrl: String?
+    ): Boolean {
+        val cleanUrl = sanitizeCandidateUrl(rawUrl) ?: return false
+        val uri = try {
+            Uri.parse(cleanUrl)
+        } catch (_: Exception) {
+            return false
+        }
+        val host = uri.host?.lowercase(Locale.US) ?: return false
+        if (JUNK_HOST_SUBSTRINGS.any { host.contains(it) }) return false
+        if (JUNK_PATH_REGEX.containsMatchIn(cleanUrl)) return false
+
+        val lastSeg = uri.lastPathSegment.orEmpty().lowercase(Locale.US)
+        val ext = lastSeg.substringAfterLast('.', "")
+            .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
+            .orEmpty()
+
+        if (ext in STATIC_NEVER_STREAM_EXTENSIONS || ext == "css" || ext == "js" || ext == "mjs") {
+            return false
+        }
+        if (ext in SEGMENT_EXTENSIONS) {
+            return false
+        }
+        // Probe .m3u8/.mpd too only if we haven't parsed their manifest metadata yet? Handled in prober.
+        if (ext in PLAYLIST_EXTENSIONS) {
+            return true
+        }
+
+        val lowerUrl = cleanUrl.lowercase(Locale.US)
+        if (PROBE_HINT_REGEX.containsMatchIn(lowerUrl)) {
+            return true
+        }
+
+        val accept = headers?.entries
+            ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+            ?.value.orEmpty()
+        val isGenericFetch = accept.isBlank() || accept == "*/*" || accept.contains("video/") ||
+            accept.contains("mpegurl", ignoreCase = true) || accept.contains("dash", ignoreCase = true)
+        val pageHost = pageUrl?.let { runCatching { Uri.parse(it).host?.lowercase(Locale.US) }.getOrNull() }
+        val isCrossOrigin = !pageHost.isNullOrBlank() && host != pageHost
+        val isExtensionless = ext.isBlank()
+        val isDisguisable = ext in DISGUISABLE_EXTENSIONS
+
+        if (accept.contains("text/html", ignoreCase = true) && !PROBE_HINT_REGEX.containsMatchIn(lowerUrl)) {
+            return false
+        }
+
+        return isGenericFetch && (isExtensionless || (isCrossOrigin && isDisguisable))
+    }
+
+    /**
+     * Inspects the start of an HTTP response body to detect HLS (`#EXTM3U`),
+     * DASH (`<MPD`), Smooth Streaming (`<SmoothStreamingMedia`), or binary video headers,
+     * and parses quality/live/variant metadata from manifests.
+     */
+    fun detectManifestOrMediaFormat(bytes: ByteArray, length: Int): MediaSignature? {
+        if (length <= 0) return null
+        val start = if (length >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            3
+        } else {
+            0
+        }
+        val snippet = try {
+            String(bytes, start, (length - start).coerceAtMost(4096), Charsets.UTF_8).trimStart()
+        } catch (_: Exception) {
+            ""
+        }
+
+        if (snippet.startsWith("#EXTM3U")) {
+            val streamInfRegex = Regex("""#EXT-X-STREAM-INF:([^\r\n]+)""", RegexOption.IGNORE_CASE)
+            val matches = streamInfRegex.findAll(snippet).toList()
+            val isMaster = matches.isNotEmpty()
+            var maxHeight = 0
+            var maxBw = 0
+            for (m in matches) {
+                val attrs = m.groupValues[1]
+                val resMatch = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE).find(attrs)
+                val height = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+                if (height > maxHeight) maxHeight = height
+                val bwMatch = Regex("""(?:AVERAGE-)?BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE).find(attrs)
+                val bw = bwMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                if (bw > maxBw) maxBw = bw
+            }
+            val resolutionLabel = heightToLabel(maxHeight)
+            val isLive = isMaster || !snippet.contains("#EXT-X-ENDLIST", ignoreCase = true)
+            return MediaSignature(
+                extension = "m3u8",
+                mimeType = "application/vnd.apple.mpegurl",
+                isPlaylist = true,
+                isMasterPlaylist = isMaster,
+                isLive = isLive,
+                resolution = resolutionLabel,
+                bandwidthKbps = (maxBw / 1000).takeIf { it > 0 },
+                variantCount = matches.size
+            )
+        }
+        if (snippet.contains("<MPD", ignoreCase = true) &&
+            (snippet.contains("urn:mpeg:dash:schema:mpd", ignoreCase = true) ||
+                snippet.startsWith("<?xml", ignoreCase = true) ||
+                snippet.startsWith("<MPD", ignoreCase = true))
+        ) {
+            val isLive = snippet.contains("""type="dynamic"""", ignoreCase = true) ||
+                snippet.contains("""type='dynamic'""", ignoreCase = true)
+            val heights = Regex("""height="(\d+)"""", RegexOption.IGNORE_CASE)
+                .findAll(snippet)
+                .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+                .maxOrNull() ?: 0
+            return MediaSignature(
+                extension = "mpd",
+                mimeType = "application/dash+xml",
+                isPlaylist = true,
+                isMasterPlaylist = true,
+                isLive = isLive,
+                resolution = heightToLabel(heights)
+            )
+        }
+        if (snippet.contains("<SmoothStreamingMedia", ignoreCase = true)) {
+            return MediaSignature(
+                extension = "ism",
+                mimeType = "application/vnd.ms-sstr+xml",
+                isPlaylist = true,
+                isMasterPlaylist = true,
+                isLive = snippet.contains("""IsLive="TRUE"""", ignoreCase = true)
+            )
+        }
+
+        // MPEG-TS sync byte 0x47 every 188 bytes
+        if (length >= 377 &&
+            bytes[0] == 0x47.toByte() &&
+            bytes[188] == 0x47.toByte() &&
+            bytes[376] == 0x47.toByte()
+        ) {
+            return MediaSignature(
+                extension = "ts",
+                mimeType = "video/mp2t",
+                isPlaylist = false,
+                isMasterPlaylist = false
+            )
+        }
+
+        // MP4 / ISO BMFF `ftyp`
+        if (length >= 8 &&
+            bytes[4] == 'f'.code.toByte() &&
+            bytes[5] == 't'.code.toByte() &&
+            bytes[6] == 'y'.code.toByte() &&
+            bytes[7] == 'p'.code.toByte()
+        ) {
+            return MediaSignature(
+                extension = "mp4",
+                mimeType = "video/mp4",
+                isPlaylist = false,
+                isMasterPlaylist = false
+            )
+        }
+
+        // Matroska / WebM EBML header
+        if (length >= 4 &&
+            bytes[0] == 0x1A.toByte() &&
+            bytes[1] == 0x45.toByte() &&
+            bytes[2] == 0xDF.toByte() &&
+            bytes[3] == 0xA3.toByte()
+        ) {
+            val isWebm = snippet.contains("webm", ignoreCase = true)
+            return MediaSignature(
+                extension = if (isWebm) "webm" else "mkv",
+                mimeType = if (isWebm) "video/webm" else "video/x-matroska",
+                isPlaylist = false,
+                isMasterPlaylist = false
+            )
+        }
+
+        // FLV header
+        if (length >= 4 &&
+            bytes[0] == 'F'.code.toByte() &&
+            bytes[1] == 'L'.code.toByte() &&
+            bytes[2] == 'V'.code.toByte()
+        ) {
+            return MediaSignature(
+                extension = "flv",
+                mimeType = "video/x-flv",
+                isPlaylist = false,
+                isMasterPlaylist = false
+            )
+        }
+
+        return null
+    }
+
+    private fun heightToLabel(height: Int): String? = when {
+        height >= 2000 -> "4K"
+        height >= 1400 -> "1440p"
+        height >= 1000 -> "1080p"
+        height >= 700 -> "720p"
+        height >= 500 -> "540p"
+        height >= 400 -> "480p"
+        height >= 300 -> "360p"
+        else -> null
+    }
+
+    data class MediaSignature(
+        val extension: String,
+        val mimeType: String,
+        val isPlaylist: Boolean,
+        val isMasterPlaylist: Boolean,
+        val isLive: Boolean = false,
+        val resolution: String? = null,
+        val bandwidthKbps: Int? = null,
+        val variantCount: Int = 0
+    )
+
+    private fun sanitizeCandidateUrl(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+            .substringBefore('#')
+            .trimEnd('"', '\'', ',', ';', ')')
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        return trimmed
+    }
+
+    private fun safeDecode(value: String): String {
+        return try {
+            URLDecoder.decode(value, "UTF-8")
+        } catch (_: Exception) {
+            value
+        }
+    }
+
+    private fun buildTitle(uri: Uri, pageTitle: String?, ext: String): String {
+        val rawSeg = safeDecode(uri.lastPathSegment.orEmpty())
+        val cleanedSeg = rawSeg.substringBeforeLast('.', rawSeg)
+            .replace(Regex("""[._-]+"""), " ")
+            .trim()
+        val isGeneric = cleanedSeg.isBlank() ||
+            cleanedSeg.lowercase(Locale.US) in setOf(
+                "index", "master", "playlist", "manifest", "video", "stream", "play",
+                "chunklist", "media", "mono", "live", "hls", "dash", "playlist txt"
+            )
+        val cleanPage = pageTitle?.trim()?.take(60).orEmpty()
+        return when {
+            !isGeneric && cleanedSeg.length <= 42 -> cleanedSeg
+            cleanPage.isNotBlank() -> cleanPage
+            !isGeneric -> cleanedSeg.take(64)
+            else -> "${uri.host.orEmpty().ifBlank { "Stream" }} ${ext.uppercase(Locale.US)}".trim()
+        }
+    }
+
+    /**
+     * Injected into the WebView (and same-origin iframes) to observe `<video>`/`<source>`
+     * elements, posters, inline `<script>` stream configs, `performance` resource timings,
+     * and live `fetch` / `XMLHttpRequest` **responses** without blocking playback.
+     */
+    const val SNIFFER_JAVASCRIPT: String = """
+        (function() {
+          function installInWindow(win) {
+            try {
+              if (!win || !win.document) return;
+              if (win.__castbeamSnifferInstalled) {
+                if (win.__castbeamScanAll) win.__castbeamScanAll();
+                return;
+              }
+              win.__castbeamSnifferInstalled = true;
+              var doc = win.document;
+
+              function getPoster() {
+                try {
+                  var v = doc.querySelector('video[poster]');
+                  if (v && v.poster) return v.poster;
+                  var og = doc.querySelector('meta[property="og:image"]');
+                  if (og && og.content) return og.content;
+                } catch (e) {}
+                return '';
+              }
+
+              function report(rawUrl, mime, hint, posterOverride) {
+                try {
+                  if (!rawUrl || typeof rawUrl !== 'string') return;
+                  var cleaned = rawUrl.trim().replace(/\\\//g, '/');
+                  if (cleaned.indexOf('blob:') === 0 || cleaned.indexOf('data:') === 0) return;
+                  var abs = new win.URL(cleaned, win.location.href).href;
+                  if (abs.indexOf('http://') === 0 || abs.indexOf('https://') === 0) {
+                    window.CastBeamSniffer.onMediaUrl(
+                      abs,
+                      mime || '',
+                      doc.title || '',
+                      win.location.href || '',
+                      hint || '',
+                      posterOverride || getPoster()
+                    );
+                  }
+                } catch (e) {}
+              }
+
+              function checkManifestText(url, mime, text) {
+                try {
+                  if (!text || typeof text !== 'string') return;
+                  var trimmed = text.replace(/^\uFEFF/, '').trimLeft();
+                  if (trimmed.indexOf('#EXTM3U') === 0) {
+                    var isMaster = trimmed.indexOf('#EXT-X-STREAM-INF') >= 0;
+                    report(url, 'application/vnd.apple.mpegurl', isMaster ? 'MASTER' : 'PLAYLIST', '');
+                    return;
+                  }
+                  if (trimmed.indexOf('<MPD') >= 0 && trimmed.length < 200000) {
+                    report(url, 'application/dash+xml', 'MASTER', '');
+                    return;
+                  }
+                  if (trimmed.indexOf('<SmoothStreamingMedia') >= 0) {
+                    report(url, 'application/vnd.ms-sstr+xml', 'MASTER', '');
+                    return;
+                  }
+                  if (trimmed.length < 250000) {
+                    var rx = /https?:\\?\/\\?\/[^"'\s<>\\)]+?\.(m3u8|mpd|m3u|ism|m2ts|mp4|mkv|flv|webm)(?:\?[^"'\s<>\\)]*)?/gi;
+                    var match;
+                    var count = 0;
+                    while ((match = rx.exec(trimmed)) !== null && count < 10) {
+                      count++;
+                      report(match[0], '', '', '');
+                    }
+                  }
+                } catch (e) {}
+              }
+
+              function shouldInspectText(ct, url) {
+                var c = (ct || '').toLowerCase();
+                if (c.indexOf('mpegurl') >= 0 || c.indexOf('dash+xml') >= 0 || c.indexOf('ms-sstr') >= 0) return true;
+                if (c.indexOf('text/plain') >= 0 || c.indexOf('application/octet-stream') >= 0) return true;
+                if (c.indexOf('json') >= 0 && /(playlist|stream|load|source|manifest|api|embed|channel|live|video)/i.test(url || '')) return true;
+                if (c === '' && /(m3u8|m3u|mpd|hls|manifest|playlist|chunklist|mono|live|stream)/i.test(url || '')) return true;
+                return false;
+              }
+
+              function scanDom() {
+                try {
+                  var nodes = doc.querySelectorAll('video, source');
+                  for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    var mime = el.getAttribute('type') || '';
+                    var poster = el.getAttribute('poster') || (el.parentElement && el.parentElement.getAttribute && el.parentElement.getAttribute('poster')) || '';
+                    if (el.currentSrc) report(el.currentSrc, mime, '', poster);
+                    if (el.src) report(el.src, mime, '', poster);
+                    var attrs = ['data-src', 'data-hls', 'data-stream', 'data-file', 'data-url', 'data-source'];
+                    for (var a = 0; a < attrs.length; a++) {
+                      var v = el.getAttribute(attrs[a]);
+                      if (v) report(v, mime, '', poster);
+                    }
+                  }
+                } catch (e) {}
+              }
+
+              function scanScripts() {
+                try {
+                  var scripts = doc.querySelectorAll('script:not([src])');
+                  var rx = /https?:\\?\/\\?\/[^"'\s<>\\)]+?\.(m3u8|mpd|m3u|ism|m2ts|mp4|mkv|flv|webm)(?:\?[^"'\s<>\\)]*)?/gi;
+                  for (var i = 0; i < scripts.length; i++) {
+                    var txt = scripts[i].textContent || '';
+                    if (txt.length > 250000) continue;
+                    var match;
+                    rx.lastIndex = 0;
+                    while ((match = rx.exec(txt)) !== null) {
+                      report(match[0], '', '', '');
+                    }
+                  }
+                } catch (e) {}
+              }
+
+              function scanPerformance() {
+                try {
+                  if (!win.performance || !win.performance.getEntriesByType) return;
+                  var entries = win.performance.getEntriesByType('resource');
+                  for (var i = 0; i < entries.length; i++) {
+                    var name = entries[i].name;
+                    if (name && /\.(m3u8|m3u|mpd|ism|isml|m2ts|mts|mp4|mkv|webm|flv)(\?|&|$)/i.test(name)) {
+                      report(name, '', '', '');
+                    }
+                  }
+                } catch (e) {}
+              }
+
+              function scanIframes() {
+                try {
+                  var frames = doc.querySelectorAll('iframe');
+                  for (var i = 0; i < frames.length; i++) {
+                    var frame = frames[i];
+                    try {
+                      if (frame.contentWindow) {
+                        installInWindow(frame.contentWindow);
+                      }
+                    } catch (err) {}
+                  }
+                } catch (e) {}
+              }
+
+              function scanAll() {
+                scanDom();
+                scanScripts();
+                scanPerformance();
+                scanIframes();
+              }
+              win.__castbeamScanAll = scanAll;
+
+              // Hook fetch request + response content-type/body sniffing
+              try {
+                var origFetch = win.fetch;
+                if (origFetch) {
+                  win.fetch = function(input) {
+                    var reqUrl = '';
+                    try {
+                      reqUrl = (typeof input === 'string') ? input : (input && input.url) || '';
+                      if (reqUrl) report(reqUrl, '', '', '');
+                    } catch (e) {}
+                    var promise = origFetch.apply(this, arguments);
+                    try {
+                      if (promise && typeof promise.then === 'function') {
+                        promise.then(function(resp) {
+                          try {
+                            if (!resp || !resp.headers) return;
+                            var finalUrl = resp.url || reqUrl;
+                            var ct = resp.headers.get('content-type') || '';
+                            var lowerCt = ct.toLowerCase();
+                            if (lowerCt.indexOf('video/') === 0 ||
+                                lowerCt.indexOf('mpegurl') >= 0 ||
+                                lowerCt.indexOf('dash+xml') >= 0 ||
+                                lowerCt.indexOf('ms-sstr') >= 0) {
+                              report(finalUrl, ct, '', '');
+                            }
+                            if (shouldInspectText(ct, finalUrl) && typeof resp.clone === 'function') {
+                              resp.clone().text().then(function(t) {
+                                checkManifestText(finalUrl, ct, t);
+                              }).catch(function() {});
+                            }
+                          } catch (e) {}
+                        }).catch(function() {});
+                      }
+                    } catch (e) {}
+                    return promise;
+                  };
+                }
+              } catch (e) {}
+
+              // Hook XMLHttpRequest open + load response sniffing
+              try {
+                var origOpen = win.XMLHttpRequest.prototype.open;
+                win.XMLHttpRequest.prototype.open = function(method, url) {
+                  try {
+                    this.__cbUrl = url ? String(url) : '';
+                    if (this.__cbUrl) report(this.__cbUrl, '', '', '');
+                  } catch (e) {}
+                  return origOpen.apply(this, arguments);
+                };
+                var origSend = win.XMLHttpRequest.prototype.send;
+                win.XMLHttpRequest.prototype.send = function() {
+                  try {
+                    var xhr = this;
+                    xhr.addEventListener('load', function() {
+                      try {
+                        var finalUrl = xhr.responseURL || xhr.__cbUrl || '';
+                        var ct = (xhr.getResponseHeader && xhr.getResponseHeader('content-type')) || '';
+                        var lowerCt = ct.toLowerCase();
+                        if (lowerCt.indexOf('video/') === 0 ||
+                            lowerCt.indexOf('mpegurl') >= 0 ||
+                            lowerCt.indexOf('dash+xml') >= 0 ||
+                            lowerCt.indexOf('ms-sstr') >= 0) {
+                          report(finalUrl, ct, '', '');
+                        }
+                        if ((xhr.responseType === '' || xhr.responseType === 'text') &&
+                            shouldInspectText(ct, finalUrl)) {
+                          checkManifestText(finalUrl, ct, xhr.responseText || '');
+                        }
+                      } catch (e) {}
+                    });
+                  } catch (e) {}
+                  return origSend.apply(this, arguments);
+                };
+              } catch (e) {}
+
+              // Hook media play events
+              try {
+                doc.addEventListener('play', function(ev) {
+                  var t = ev && ev.target;
+                  if (t && (t.currentSrc || t.src)) {
+                    report(t.currentSrc || t.src, '', '', t.getAttribute('poster') || '');
+                  }
+                  scanAll();
+                }, true);
+              } catch (e) {}
+
+              try {
+                var observer = new win.MutationObserver(function() {
+                  scanDom();
+                  scanIframes();
+                });
+                observer.observe(doc.documentElement || doc.body, {
+                  childList: true,
+                  subtree: true,
+                  attributes: true,
+                  attributeFilter: ['src', 'data-src', 'data-hls', 'data-stream', 'data-file']
+                });
+              } catch (e) {}
+
+              scanAll();
+              var checks = 0;
+              var timer = win.setInterval(function() {
+                checks++;
+                scanAll();
+                if (checks >= 10) win.clearInterval(timer);
+              }, 2500);
+            } catch (e) {}
+          }
+
+          installInWindow(window);
+        })();
+    """
+}
