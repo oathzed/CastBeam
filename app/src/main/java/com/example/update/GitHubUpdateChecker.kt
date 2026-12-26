@@ -78,6 +78,8 @@ sealed class UpdateDownloadState {
  */
 object GitHubUpdateChecker {
 
+    const val DEFAULT_REPO = "oathzed/CastBeam"
+
     private val repoPattern = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
     private val versionSegmentPattern = Regex("\\d+")
     private const val MIN_VALID_APK_BYTES = 100L * 1024L

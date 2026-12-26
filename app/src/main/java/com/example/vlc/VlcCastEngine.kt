@@ -57,8 +57,14 @@ class VlcCastEngine(context: Context) {
     private val powerManager =
         appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
 
+    @Volatile
     private var libVLC: LibVLC? = null
+    @Volatile
     private var mediaPlayer: MediaPlayer? = null
+    @Volatile
+    private var isInitializingEngine = false
+    private var hasScheduledStartup = false
+    private var lastDiscoveryStartAtMs = 0L
     private val discoverers = mutableListOf<RendererDiscoverer>()
     private val rendererItems = linkedMapOf<String, RendererItem>()
     private val nsdDevices = linkedMapOf<String, NsdCastDevice>()
@@ -313,8 +319,18 @@ class VlcCastEngine(context: Context) {
     }
 
     init {
-        registerNetworkCallback()
-        initializeEngine()
+        // Defer native LibVLC initialization, network callbacks, and device discovery
+        // past the first Compose frame so the splash screen dismisses immediately.
+        mainHandler.post {
+            if (isReleased || hasScheduledStartup) return@post
+            hasScheduledStartup = true
+            registerNetworkCallback()
+            refreshNetworkAndPermissionState(restartIfNeeded = false)
+            initializeEngine()
+            if (isAppInForeground && hasLocalNetworkPermission()) {
+                startDiscovery()
+            }
+        }
     }
 
     private fun registerNetworkCallback() {
@@ -394,7 +410,8 @@ class VlcCastEngine(context: Context) {
                 localNetworkPermissionGranted = permGranted
             )
         }
-        if (restartIfNeeded && isAppInForeground && permGranted &&
+        val recentlyStarted = (System.currentTimeMillis() - lastDiscoveryStartAtMs) < 1_500L
+        if (restartIfNeeded && isAppInForeground && permGranted && !recentlyStarted &&
             (discoverers.isEmpty() && !nsdActive && !ssdpActive)
         ) {
             startDiscovery()
@@ -451,55 +468,73 @@ class VlcCastEngine(context: Context) {
     }
 
     fun initializeEngine() {
-        if (isReleased || libVLC != null) return
-        try {
-            acquireMulticastLock()
-            val options = ArrayList<String>().apply {
-                add("--quiet")
-                add("--no-drop-late-frames")
-                add("--no-skip-frames")
-                add("--rtsp-tcp")
-                add("--network-caching=${currentSettings.networkCachingMs}")
-                add("--http-reconnect")
-                add("--no-video-title-show")
-                add("--no-osd")
-                add("--sout-chromecast-show-perf-warning=0")
-                add("--audio-language=en,eng,english")
-            }
-            val instance = try {
-                LibVLC(appContext, options)
-            } finally {
-                silenceNativeStdioRedirect()
-            }
-            val player = MediaPlayer(instance)
-            player.volume = _snapshot.value.volume
-            player.setEventListener(playerEventListener)
+        if (isReleased || libVLC != null || isInitializingEngine) return
+        isInitializingEngine = true
+        Thread({
+            try {
+                acquireMulticastLock()
+                val options = ArrayList<String>().apply {
+                    add("--quiet")
+                    add("--no-drop-late-frames")
+                    add("--no-skip-frames")
+                    add("--rtsp-tcp")
+                    add("--network-caching=${currentSettings.networkCachingMs}")
+                    add("--http-reconnect")
+                    add("--no-video-title-show")
+                    add("--no-osd")
+                    add("--sout-chromecast-show-perf-warning=0")
+                    add("--audio-language=en,eng,english")
+                }
+                val instance = try {
+                    LibVLC(appContext, options)
+                } finally {
+                    silenceNativeStdioRedirect()
+                }
+                val player = MediaPlayer(instance)
+                val versionText = try {
+                    LibVLC.version().ifBlank { "LibVLC ${LibVLC.majorVersion()}.x" }
+                } catch (_: Throwable) {
+                    "LibVLC 3.6.5"
+                }
 
-            libVLC = instance
-            mediaPlayer = player
-
-            val versionText = try {
-                LibVLC.version().ifBlank { "LibVLC ${LibVLC.majorVersion()}.x" }
-            } catch (_: Throwable) {
-                "LibVLC 3.6.5"
+                mainHandler.post {
+                    isInitializingEngine = false
+                    if (isReleased) {
+                        runCatching { player.release() }
+                        runCatching { instance.release() }
+                        return@post
+                    }
+                    player.volume = _snapshot.value.volume
+                    player.setEventListener(playerEventListener)
+                    libVLC = instance
+                    mediaPlayer = player
+                    _snapshot.update {
+                        it.copy(
+                            engineReady = true,
+                            engineError = null,
+                            vlcVersion = versionText,
+                            isWifiConnected = checkWifiConnected()
+                        )
+                    }
+                    if (isAppInForeground && hasLocalNetworkPermission() && discoverers.isEmpty()) {
+                        startVlcDiscoverers(instance)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "LibVLC failed to initialize", t)
+                mainHandler.post {
+                    isInitializingEngine = false
+                    _snapshot.update {
+                        it.copy(
+                            engineReady = false,
+                            engineError = t.localizedMessage ?: "LibVLC native engine could not start."
+                        )
+                    }
+                }
             }
-            _snapshot.update {
-                it.copy(
-                    engineReady = true,
-                    engineError = null,
-                    vlcVersion = versionText,
-                    isWifiConnected = checkWifiConnected()
-                )
-            }
-            startDiscovery()
-        } catch (t: Throwable) {
-            Log.e(TAG, "LibVLC failed to initialize", t)
-            _snapshot.update {
-                it.copy(
-                    engineReady = false,
-                    engineError = t.localizedMessage ?: "LibVLC native engine could not start."
-                )
-            }
+        }, "CastBeam-VlcInit").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -590,19 +625,39 @@ class VlcCastEngine(context: Context) {
             return
         }
 
-        val vlc = libVLC
-        if (vlc == null) {
-            initializeEngine()
-            // Still start Android NSD + SSDP discovery even if LibVLC is unavailable
-            acquireMulticastLock()
-            nsdDiscovery.start(clearExisting = false)
-            ssdpDiscovery.start(clearExisting = false)
-            return
-        }
-
+        lastDiscoveryStartAtMs = System.currentTimeMillis()
         stopDiscoveryInternal(clearRenderers = false)
         acquireMulticastLock()
 
+        val vlc = libVLC
+        val startedNames = if (vlc != null) {
+            startVlcDiscoverers(vlc)
+        } else {
+            initializeEngine()
+            emptyList()
+        }
+
+        // Always run Android's native NsdManager (_googlecast._tcp., _amzn-wplay._tcp., _airplay._tcp.,
+        // _xbmc-jsonrpc-h._tcp.) and SSDP (DLNA/UPnP, Roku ECP, DIAL) in parallel so every major TV brand
+        // is discovered immediately without waiting for native LibVLC initialization.
+        nsdDiscovery.start(clearExisting = false)
+        ssdpDiscovery.start(clearExisting = false)
+
+        _snapshot.update {
+            it.copy(
+                isScanning = true,
+                activeDiscoverers = startedNames,
+                ssdpActive = ssdpActive,
+                isWifiConnected = checkWifiConnected(),
+                hasActiveVpn = checkVpnActive(),
+                localNetworkPermissionRequired = permRequired,
+                localNetworkPermissionGranted = permGranted
+            )
+        }
+    }
+
+    private fun startVlcDiscoverers(vlc: LibVLC): List<String> {
+        if (isReleased) return emptyList()
         val descriptions = try {
             RendererDiscoverer.list(vlc)
         } catch (t: Throwable) {
@@ -631,22 +686,13 @@ class VlcCastEngine(context: Context) {
             }
         }
 
-        // Always run Android's native NsdManager (_googlecast._tcp., _amzn-wplay._tcp., _airplay._tcp.)
-        // and SSDP (DLNA/UPnP, Roku ECP, DIAL) in parallel so every major TV brand is discovered.
-        nsdDiscovery.start(clearExisting = false)
-        ssdpDiscovery.start(clearExisting = false)
-
         _snapshot.update {
             it.copy(
                 isScanning = discoverers.isNotEmpty() || nsdActive || ssdpActive,
-                activeDiscoverers = startedNames,
-                ssdpActive = ssdpActive,
-                isWifiConnected = checkWifiConnected(),
-                hasActiveVpn = checkVpnActive(),
-                localNetworkPermissionRequired = permRequired,
-                localNetworkPermissionGranted = permGranted
+                activeDiscoverers = startedNames
             )
         }
+        return startedNames
     }
 
     private fun startSingleVlcDiscoverer(vlc: LibVLC, name: String): String? {
@@ -1895,6 +1941,18 @@ class VlcCastEngine(context: Context) {
         isNudgingTvOverlay = false
         pendingTvOverlayNudgeRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingTvOverlayNudgeRunnable = null
+    }
+
+    fun reportStreamError(title: String?, url: String?, message: String) {
+        _snapshot.update {
+            it.copy(
+                phase = PlaybackPhase.ERROR,
+                currentTitle = title?.takeIf { t -> t.isNotBlank() } ?: it.currentTitle,
+                currentUrl = url?.takeIf { u -> u.isNotBlank() } ?: it.currentUrl,
+                isMetadataLoading = false,
+                lastErrorMessage = message
+            )
+        }
     }
 
     fun stopPlayback() {

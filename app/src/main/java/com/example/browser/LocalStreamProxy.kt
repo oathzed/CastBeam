@@ -43,7 +43,8 @@ object LocalStreamProxy {
         val referer: String?,
         val origin: String?,
         val userAgent: String?,
-        val cookies: String?
+        val cookies: String?,
+        @Volatile var dropOrigin: Boolean = false
     )
 
     private const val MAX_SESSIONS = 32
@@ -119,10 +120,11 @@ object LocalStreamProxy {
         referer: String?,
         origin: String?,
         userAgent: String?,
-        cookies: String?
+        cookies: String?,
+        deriveOriginIfMissing: Boolean = true
     ): String {
         val port = ensureLoopbackStarted()
-        val session = storeSession(targetUrl, extension, referer, origin, userAgent, cookies)
+        val session = storeSession(targetUrl, extension, referer, origin, userAgent, cookies, deriveOriginIfMissing)
         return "http://127.0.0.1:$port/s/${session.id}/stream.${session.extension}"
     }
 
@@ -136,11 +138,12 @@ object LocalStreamProxy {
         referer: String?,
         origin: String?,
         userAgent: String?,
-        cookies: String?
+        cookies: String?,
+        deriveOriginIfMissing: Boolean = true
     ): String? {
         val wifiIp = getLocalWifiIpv4() ?: return null
         val port = ensureLanStarted()
-        val session = storeSession(targetUrl, extension, referer, origin, userAgent, cookies)
+        val session = storeSession(targetUrl, extension, referer, origin, userAgent, cookies, deriveOriginIfMissing)
         return "http://$wifiIp:$port/s/${session.id}/stream.${session.extension}"
     }
 
@@ -150,18 +153,22 @@ object LocalStreamProxy {
         referer: String?,
         origin: String?,
         userAgent: String?,
-        cookies: String?
+        cookies: String?,
+        deriveOriginIfMissing: Boolean = true
     ): Session {
         val id = UUID.randomUUID().toString().replace("-", "").take(12)
         val cleanExt = extension.lowercase(Locale.US).ifBlank { "m3u8" }
+        val resolvedOrigin = origin?.takeIf { it.isNotBlank() }
+            ?: if (deriveOriginIfMissing) StreamResolver.deriveOrigin(referer) else null
         val session = Session(
             id = id,
             rootUrl = targetUrl,
             extension = cleanExt,
             referer = referer?.takeIf { it.isNotBlank() },
-            origin = origin?.takeIf { it.isNotBlank() } ?: StreamResolver.deriveOrigin(referer),
+            origin = resolvedOrigin,
             userAgent = userAgent?.takeIf { it.isNotBlank() },
-            cookies = cookies?.takeIf { it.isNotBlank() }
+            cookies = cookies?.takeIf { it.isNotBlank() },
+            dropOrigin = !deriveOriginIfMissing && origin.isNullOrBlank()
         )
         synchronized(sessions) {
             if (sessions.size >= MAX_SESSIONS) {
@@ -320,26 +327,40 @@ object LocalStreamProxy {
                     return
                 }
 
-                val reqBuilder = Request.Builder()
-                    .url(targetUrl)
-                    .header("Accept", "*/*")
-                if (!session.referer.isNullOrBlank()) reqBuilder.header("Referer", session.referer)
-                if (!session.origin.isNullOrBlank()) reqBuilder.header("Origin", session.origin)
-                if (!session.userAgent.isNullOrBlank()) reqBuilder.header("User-Agent", session.userAgent)
                 val cookie = session.cookies
                     ?: runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
-                if (!cookie.isNullOrBlank()) reqBuilder.header("Cookie", cookie)
-                if (!rangeHeader.isNullOrBlank() && !isExplicitPlaylistRequest) {
-                    reqBuilder.header("Range", rangeHeader)
+                fun buildUpstreamRequest(includeOrigin: Boolean): Request {
+                    val reqBuilder = Request.Builder()
+                        .url(targetUrl)
+                        .header("Accept", "*/*")
+                    if (!session.referer.isNullOrBlank()) reqBuilder.header("Referer", session.referer)
+                    if (includeOrigin && !session.origin.isNullOrBlank()) reqBuilder.header("Origin", session.origin)
+                    if (!session.userAgent.isNullOrBlank()) reqBuilder.header("User-Agent", session.userAgent)
+                    if (!cookie.isNullOrBlank()) reqBuilder.header("Cookie", cookie)
+                    if (!rangeHeader.isNullOrBlank() && !isExplicitPlaylistRequest) {
+                        reqBuilder.header("Range", rangeHeader)
+                    }
+                    if (method == "HEAD") {
+                        reqBuilder.head()
+                    } else {
+                        reqBuilder.get()
+                    }
+                    return reqBuilder.build()
                 }
 
-                if (method == "HEAD") {
-                    reqBuilder.head()
-                } else {
-                    reqBuilder.get()
+                val sendOriginInitially = !session.dropOrigin && !session.origin.isNullOrBlank()
+                var upstreamResp = executeWithRetry(buildUpstreamRequest(includeOrigin = sendOriginInitially))
+                if ((upstreamResp.code == 401 || upstreamResp.code == 403) && sendOriginInitially) {
+                    upstreamResp.close()
+                    val retryResp = executeWithRetry(buildUpstreamRequest(includeOrigin = false))
+                    if (retryResp.isSuccessful || retryResp.code == 206) {
+                        session.dropOrigin = true
+                        Log.i(TAG, "Upstream succeeded after dropping Origin header for ${session.id}")
+                    }
+                    upstreamResp = retryResp
                 }
 
-                executeWithRetry(reqBuilder.build()).use { resp ->
+                upstreamResp.use { resp ->
                     val contentType = resp.header("Content-Type").orEmpty()
                     val lowerCt = contentType.substringBefore(';').trim().lowercase(Locale.US)
                     val isPlaylistCandidate = lowerCt.contains("mpegurl") ||
@@ -374,7 +395,7 @@ object LocalStreamProxy {
                     }
 
                     val isExplicitVideo = lowerCt.startsWith("video/") && !lowerCt.contains("mpegurl")
-                    if (isPlaylistCandidate && !isExplicitVideo && resp.isSuccessful) {
+                    if (isPlaylistCandidate && (!isExplicitVideo || isExplicitPlaylistRequest) && resp.isSuccessful) {
                         val rawStream = body.byteStream()
                         val peekBuf = ByteArray(64)
                         var peekLen = 0
@@ -439,8 +460,14 @@ object LocalStreamProxy {
                     pipeStream(body.byteStream(), out)
                     out.flush()
                 }
-            } catch (_: Exception) {
-                // Broken pipe / closed socket on seek or stop is normal
+            } catch (e: Exception) {
+                val msg = e.message.orEmpty()
+                val isExpectedDisconnect = msg.contains("Broken pipe", ignoreCase = true) ||
+                    msg.contains("Connection reset", ignoreCase = true) ||
+                    msg.contains("Socket closed", ignoreCase = true)
+                if (!isExpectedDisconnect) {
+                    Log.w(TAG, "Proxy request error: ${e.javaClass.simpleName}: $msg")
+                }
             }
         }
     }
@@ -457,6 +484,8 @@ object LocalStreamProxy {
         val lowerUpstream = upstreamContentType.substringBefore(';').trim().lowercase(Locale.US)
         val isMisleading = lowerUpstream.isBlank() ||
             lowerUpstream == "application/octet-stream" ||
+            lowerUpstream == "binary/octet-stream" ||
+            lowerUpstream == "application/x-unknown" ||
             lowerUpstream.startsWith("image/") ||
             lowerUpstream.startsWith("text/")
         if (isMisleading) {
@@ -564,16 +593,32 @@ object LocalStreamProxy {
         var expectMediaSegment = false
 
         fun proxify(rawRef: String, forcedSuffix: String? = null): String {
-            val trimmedRef = rawRef.trim().replace(" ", "%20")
-            val abs = try {
-                URI(baseUrl).resolve(trimmedRef).toString()
-            } catch (_: Exception) {
-                if (trimmedRef.startsWith("http://", ignoreCase = true) ||
-                    trimmedRef.startsWith("https://", ignoreCase = true)
-                ) {
-                    trimmedRef
-                } else {
-                    return rawRef
+            val trimmedRef = rawRef.trim()
+                .replace(" ", "%20")
+                .replace("|", "%7C")
+                .replace("^", "%5E")
+                .replace("{", "%7B")
+                .replace("}", "%7D")
+                .replace("\\", "/")
+            val abs = when {
+                trimmedRef.startsWith("http://", ignoreCase = true) ||
+                    trimmedRef.startsWith("https://", ignoreCase = true) -> trimmedRef
+                trimmedRef.startsWith("//") -> {
+                    val scheme = runCatching { URI(baseUrl).scheme }.getOrNull() ?: "https"
+                    "$scheme:$trimmedRef"
+                }
+                else -> try {
+                    URI(baseUrl).resolve(trimmedRef).toString()
+                } catch (_: Exception) {
+                    val baseWithoutQuery = baseUrl.substringBefore('?').substringBefore('#')
+                    if (trimmedRef.startsWith("/")) {
+                        val originMatch = Regex("""^(https?://[^/]+)""").find(baseWithoutQuery)?.groupValues?.getOrNull(1)
+                            ?: return rawRef
+                        "$originMatch$trimmedRef"
+                    } else {
+                        val dir = baseWithoutQuery.substringBeforeLast('/')
+                        "$dir/$trimmedRef"
+                    }
                 }
             }
             if (!abs.startsWith("http://", ignoreCase = true) &&

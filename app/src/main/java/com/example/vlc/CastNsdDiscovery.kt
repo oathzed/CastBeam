@@ -12,6 +12,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val NSD_TAG = "CastNsdDiscovery"
 private const val GOOGLE_CAST_SERVICE_TYPE = "_googlecast._tcp."
@@ -54,12 +55,17 @@ class CastNsdDiscovery(
     private val serviceInfoCallbacks = linkedMapOf<String, Any>()
     private val pendingResolveQueue = ArrayDeque<NsdServiceInfo>()
     private var isResolvingLegacy = false
+    @Volatile
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile
     private var fireTvListener: NsdManager.DiscoveryListener? = null
+    @Volatile
     private var airPlayListener: NsdManager.DiscoveryListener? = null
+    @Volatile
     private var kodiListener: NsdManager.DiscoveryListener? = null
     private var isActive = false
     private var isReleased = false
+    private val discoveryGeneration = AtomicInteger(0)
 
     fun start(clearExisting: Boolean = false) {
         if (isReleased) return
@@ -124,17 +130,25 @@ class CastNsdDiscovery(
             }
         }
 
-        try {
-            discoveryListener = listener
-            manager.discoverServices(GOOGLE_CAST_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (t: Throwable) {
-            Log.w(NSD_TAG, "Unable to start NSD discovery", t)
-            discoveryListener = null
-            isActive = false
-            postStatus(
-                active = false,
-                error = t.localizedMessage ?: "Unable to start local network discovery."
-            )
+        val gen = discoveryGeneration.incrementAndGet()
+        callbackExecutor.execute {
+            if (isReleased || discoveryGeneration.get() != gen) return@execute
+            try {
+                discoveryListener = listener
+                manager.discoverServices(GOOGLE_CAST_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            } catch (t: Throwable) {
+                Log.w(NSD_TAG, "Unable to start NSD discovery", t)
+                mainHandler.post {
+                    if (discoveryListener === listener) {
+                        discoveryListener = null
+                        isActive = false
+                        postStatus(
+                            active = false,
+                            error = t.localizedMessage ?: "Unable to start local network discovery."
+                        )
+                    }
+                }
+            }
         }
 
         // Secondary discovery for Amazon Fire TV (Whisperplay mDNS)
@@ -172,12 +186,15 @@ class CastNsdDiscovery(
                 }
             }
         }
-        try {
-            fireTvListener = wplayListener
-            manager.discoverServices(AMAZON_WHISPERPLAY_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, wplayListener)
-        } catch (t: Throwable) {
-            fireTvListener = null
-            Log.d(NSD_TAG, "Fire TV NSD discovery skipped", t)
+        callbackExecutor.execute {
+            if (isReleased || discoveryGeneration.get() != gen) return@execute
+            try {
+                fireTvListener = wplayListener
+                manager.discoverServices(AMAZON_WHISPERPLAY_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, wplayListener)
+            } catch (t: Throwable) {
+                if (fireTvListener === wplayListener) fireTvListener = null
+                Log.d(NSD_TAG, "Fire TV NSD discovery skipped", t)
+            }
         }
 
         // Tertiary discovery for AirPlay receivers (_airplay._tcp.)
@@ -215,12 +232,15 @@ class CastNsdDiscovery(
                 }
             }
         }
-        try {
-            airPlayListener = apListener
-            manager.discoverServices(AIRPLAY_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, apListener)
-        } catch (t: Throwable) {
-            airPlayListener = null
-            Log.d(NSD_TAG, "AirPlay NSD discovery skipped", t)
+        callbackExecutor.execute {
+            if (isReleased || discoveryGeneration.get() != gen) return@execute
+            try {
+                airPlayListener = apListener
+                manager.discoverServices(AIRPLAY_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, apListener)
+            } catch (t: Throwable) {
+                if (airPlayListener === apListener) airPlayListener = null
+                Log.d(NSD_TAG, "AirPlay NSD discovery skipped", t)
+            }
         }
 
         // Quaternary discovery for Kodi HTTP JSON-RPC receivers (_xbmc-jsonrpc-h._tcp.)
@@ -258,16 +278,20 @@ class CastNsdDiscovery(
                 }
             }
         }
-        try {
-            kodiListener = kListener
-            manager.discoverServices(KODI_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, kListener)
-        } catch (t: Throwable) {
-            kodiListener = null
-            Log.d(NSD_TAG, "Kodi NSD discovery skipped", t)
+        callbackExecutor.execute {
+            if (isReleased || discoveryGeneration.get() != gen) return@execute
+            try {
+                kodiListener = kListener
+                manager.discoverServices(KODI_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, kListener)
+            } catch (t: Throwable) {
+                if (kodiListener === kListener) kodiListener = null
+                Log.d(NSD_TAG, "Kodi NSD discovery skipped", t)
+            }
         }
     }
 
     fun stop(clearDevices: Boolean = false) {
+        discoveryGeneration.incrementAndGet()
         val manager = nsdManager
         val listener = discoveryListener
         val wplayListener = fireTvListener
@@ -281,43 +305,27 @@ class CastNsdDiscovery(
         pendingResolveQueue.clear()
         isResolvingLegacy = false
 
-        if (manager != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val callbacks = serviceInfoCallbacks.values.toList()
-                serviceInfoCallbacks.clear()
-                for (cb in callbacks) {
-                    try {
-                        @Suppress("UNCHECKED_CAST")
-                        manager.unregisterServiceInfoCallback(cb as NsdManager.ServiceInfoCallback)
-                    } catch (_: Throwable) {
-                    }
-                }
-            } else {
-                serviceInfoCallbacks.clear()
-            }
+        val callbacks = serviceInfoCallbacks.values.toList()
+        serviceInfoCallbacks.clear()
 
-            if (listener != null) {
-                try {
-                    manager.stopServiceDiscovery(listener)
-                } catch (_: Throwable) {
-                }
-            }
-            if (wplayListener != null) {
-                try {
-                    manager.stopServiceDiscovery(wplayListener)
-                } catch (_: Throwable) {
-                }
-            }
-            if (apListener != null) {
-                try {
-                    manager.stopServiceDiscovery(apListener)
-                } catch (_: Throwable) {
-                }
-            }
-            if (kListener != null) {
-                try {
-                    manager.stopServiceDiscovery(kListener)
-                } catch (_: Throwable) {
+        if (manager != null && (callbacks.isNotEmpty() || listener != null || wplayListener != null || apListener != null || kListener != null)) {
+            runCatching {
+                callbackExecutor.execute {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        for (cb in callbacks) {
+                            try {
+                                @Suppress("UNCHECKED_CAST")
+                                manager.unregisterServiceInfoCallback(cb as NsdManager.ServiceInfoCallback)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    listOfNotNull(listener, wplayListener, apListener, kListener).forEach { l ->
+                        try {
+                            manager.stopServiceDiscovery(l)
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
             }
         }

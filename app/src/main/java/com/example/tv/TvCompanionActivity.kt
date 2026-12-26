@@ -73,7 +73,9 @@ class TvCompanionActivity : ComponentActivity() {
                 val preferences = remember { CastPreferences(applicationContext) }
                 val scope = rememberCoroutineScope()
                 val status by TvCompanionServer.status.collectAsStateWithLifecycle()
-                val githubRepo by preferences.githubUpdateRepo.collectAsStateWithLifecycle(initialValue = "")
+                val githubRepo by preferences.githubUpdateRepo.collectAsStateWithLifecycle(
+                    initialValue = GitHubUpdateChecker.DEFAULT_REPO
+                )
                 var updateResult by remember { mutableStateOf<UpdateCheckResult>(UpdateCheckResult.Idle) }
                 var downloadState by remember { mutableStateOf<UpdateDownloadState>(UpdateDownloadState.Idle) }
 

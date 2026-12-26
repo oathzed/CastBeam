@@ -179,7 +179,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val githubUpdateRepo: StateFlow<String> = preferences.githubUpdateRepo
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), GitHubUpdateChecker.DEFAULT_REPO)
 
     private val _updateCheckResult = MutableStateFlow<UpdateCheckResult>(UpdateCheckResult.Idle)
     val updateCheckResult: StateFlow<UpdateCheckResult> = _updateCheckResult.asStateFlow()
@@ -868,6 +868,18 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             )
 
             if (resolved.errorMessage != null) {
+                vlcEngine.reportStreamError(
+                    title = request.title,
+                    url = request.url,
+                    message = resolved.errorMessage
+                )
+                _uiState.update {
+                    it.copy(
+                        showDevicePicker = false,
+                        pendingCastAfterDeviceSelect = false,
+                        showFullPlayer = true
+                    )
+                }
                 return@launch
             }
 
@@ -915,6 +927,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                 )
 
             val playbackUrl = if (resolved.needsProxy) {
+                val allowDerivedOrigin = !resolved.suppressOrigin
                 if (isLanTv) {
                     val lanUrl = LocalStreamProxy.registerLan(
                         targetUrl = resolved.url,
@@ -922,8 +935,18 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         referer = resolved.referer,
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
-                        cookies = resolved.cookies
-                    ) ?: return@launch
+                        cookies = resolved.cookies,
+                        deriveOriginIfMissing = allowDerivedOrigin
+                    )
+                    if (lanUrl == null) {
+                        vlcEngine.reportStreamError(
+                            title = request.title,
+                            url = resolved.url,
+                            message = "Connect to Wi-Fi so your TV can reach this phone's stream relay."
+                        )
+                        _uiState.update { it.copy(showFullPlayer = true) }
+                        return@launch
+                    }
                     lanUrl
                 } else if (canCastDirectLan) {
                     LocalStreamProxy.registerLan(
@@ -932,14 +955,16 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         referer = resolved.referer,
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
-                        cookies = resolved.cookies
+                        cookies = resolved.cookies,
+                        deriveOriginIfMissing = allowDerivedOrigin
                     ) ?: LocalStreamProxy.register(
                         targetUrl = resolved.url,
                         extension = resolved.extension,
                         referer = resolved.referer,
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
-                        cookies = resolved.cookies
+                        cookies = resolved.cookies,
+                        deriveOriginIfMissing = allowDerivedOrigin
                     )
                 } else {
                     LocalStreamProxy.register(
@@ -948,7 +973,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         referer = resolved.referer,
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
-                        cookies = resolved.cookies
+                        cookies = resolved.cookies,
+                        deriveOriginIfMissing = allowDerivedOrigin
                     )
                 }
             } else {
@@ -1099,6 +1125,18 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                 )
 
                 if (resolved.errorMessage != null) {
+                    vlcEngine.reportStreamError(
+                        title = cachedHeaders?.title ?: existingProbe.title,
+                        url = initialUrl,
+                        message = resolved.errorMessage
+                    )
+                    _uiState.update {
+                        it.copy(
+                            showDevicePicker = false,
+                            pendingCastAfterDeviceSelect = false,
+                            showFullPlayer = true
+                        )
+                    }
                     return@launch
                 }
 
@@ -1139,6 +1177,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                     )
 
                 playbackUrl = if (resolved.needsProxy) {
+                    val allowDerivedOrigin = !resolved.suppressOrigin
                     if (isLanTv) {
                         val lanUrl = LocalStreamProxy.registerLan(
                             targetUrl = resolved.url,
@@ -1146,8 +1185,18 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                             referer = resolved.referer,
                             origin = resolved.origin,
                             userAgent = resolved.userAgent,
-                            cookies = resolved.cookies
-                        ) ?: return@launch
+                            cookies = resolved.cookies,
+                            deriveOriginIfMissing = allowDerivedOrigin
+                        )
+                        if (lanUrl == null) {
+                            vlcEngine.reportStreamError(
+                                title = cachedHeaders?.title ?: existingProbe.title,
+                                url = resolved.url,
+                                message = "Connect to Wi-Fi so your TV can reach this phone's stream relay."
+                            )
+                            _uiState.update { it.copy(showFullPlayer = true) }
+                            return@launch
+                        }
                         lanUrl
                     } else if (canCastDirectLan) {
                         LocalStreamProxy.registerLan(
@@ -1156,14 +1205,16 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                             referer = resolved.referer,
                             origin = resolved.origin,
                             userAgent = resolved.userAgent,
-                            cookies = resolved.cookies
+                            cookies = resolved.cookies,
+                            deriveOriginIfMissing = allowDerivedOrigin
                         ) ?: LocalStreamProxy.register(
                             targetUrl = resolved.url,
                             extension = resolved.extension,
                             referer = resolved.referer,
                             origin = resolved.origin,
                             userAgent = resolved.userAgent,
-                            cookies = resolved.cookies
+                            cookies = resolved.cookies,
+                            deriveOriginIfMissing = allowDerivedOrigin
                         )
                     } else {
                         LocalStreamProxy.register(
@@ -1172,7 +1223,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                             referer = resolved.referer,
                             origin = resolved.origin,
                             userAgent = resolved.userAgent,
-                            cookies = resolved.cookies
+                            cookies = resolved.cookies,
+                            deriveOriginIfMissing = allowDerivedOrigin
                         )
                     }
                 } else {

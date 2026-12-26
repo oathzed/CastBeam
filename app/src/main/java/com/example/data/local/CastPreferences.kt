@@ -16,6 +16,7 @@ import com.example.browser.BrowserTabState
 import com.example.browser.BrowserTabStore
 import com.example.stremio.StremioAddon
 import com.example.stremio.StremioAddonStore
+import com.example.update.GitHubUpdateChecker
 import com.example.vlc.CastEngineSettings
 import com.example.vlc.ChromecastVideoMode
 import com.example.vlc.HwDecodeMode
@@ -102,7 +103,7 @@ class CastPreferences(private val context: Context) {
     }
 
     val githubUpdateRepo: Flow<String> = context.castDataStore.data.map { prefs ->
-        prefs[Keys.GITHUB_UPDATE_REPO].orEmpty()
+        prefs[Keys.GITHUB_UPDATE_REPO]?.takeIf { it.isNotBlank() } ?: GitHubUpdateChecker.DEFAULT_REPO
     }
 
     suspend fun setQuality(quality: TranscodeQuality) {

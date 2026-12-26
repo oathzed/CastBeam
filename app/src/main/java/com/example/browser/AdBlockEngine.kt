@@ -318,6 +318,7 @@ object AdBlockEngine {
         appContext = ctx
 
         scope.launch {
+            kotlinx.coroutines.delay(500L)
             loadCachedAndMaybeRefresh(ctx, forceRefresh = false)
         }
     }
