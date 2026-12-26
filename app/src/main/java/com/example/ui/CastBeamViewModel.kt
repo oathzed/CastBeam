@@ -32,6 +32,10 @@ import com.example.stremio.StremioClient
 import com.example.stremio.StremioEpisode
 import com.example.stremio.StremioMetaDetails
 import com.example.stremio.StremioStream
+import com.example.update.GitHubReleaseInfo
+import com.example.update.GitHubUpdateChecker
+import com.example.update.UpdateCheckResult
+import com.example.update.UpdateDownloadState
 import com.example.vlc.CastEngineHolder
 import com.example.vlc.CastEngineSettings
 import com.example.vlc.CastEngineSnapshot
@@ -173,6 +177,15 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
 
     val savedKodiDevices: StateFlow<List<SavedKodiDevice>> = preferences.savedKodiDevices
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val githubUpdateRepo: StateFlow<String> = preferences.githubUpdateRepo
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+
+    private val _updateCheckResult = MutableStateFlow<UpdateCheckResult>(UpdateCheckResult.Idle)
+    val updateCheckResult: StateFlow<UpdateCheckResult> = _updateCheckResult.asStateFlow()
+
+    private val _updateDownloadState = MutableStateFlow<UpdateDownloadState>(UpdateDownloadState.Idle)
+    val updateDownloadState: StateFlow<UpdateDownloadState> = _updateDownloadState.asStateFlow()
 
     val adBlockStats: StateFlow<AdBlockStats> = AdBlockEngine.stats
 
@@ -1462,6 +1475,124 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             }
             vlcEngine.updateManualKodiDevices(updated)
             preferences.saveKodiDevices(updated)
+        }
+    }
+
+    fun saveGithubUpdateRepo(rawInput: String, onResult: (Boolean, String?) -> Unit) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            viewModelScope.launch {
+                preferences.setGithubUpdateRepo("")
+                _updateCheckResult.value = UpdateCheckResult.Idle
+                onResult(true, null)
+            }
+            return
+        }
+        val normalized = GitHubUpdateChecker.normalizeRepo(trimmed)
+        if (normalized == null) {
+            onResult(false, "Enter a valid GitHub repo like owner/repo or its GitHub URL.")
+            return
+        }
+        viewModelScope.launch {
+            preferences.setGithubUpdateRepo(normalized)
+            _updateCheckResult.value = UpdateCheckResult.Idle
+            onResult(true, null)
+            checkForAppUpdates(repoOverride = normalized)
+        }
+    }
+
+    fun checkForAppUpdates(repoOverride: String? = null) {
+        val repo = (repoOverride ?: githubUpdateRepo.value).trim()
+        if (repo.isBlank()) {
+            _updateCheckResult.value = UpdateCheckResult.Error("Set a GitHub repository first.")
+            return
+        }
+        if (_updateCheckResult.value is UpdateCheckResult.Checking) return
+        _updateCheckResult.value = UpdateCheckResult.Checking
+        _updateDownloadState.value = UpdateDownloadState.Idle
+        viewModelScope.launch {
+            _updateCheckResult.value = GitHubUpdateChecker.fetchLatestRelease(repo)
+        }
+    }
+
+    fun downloadAndInstallUpdate(release: GitHubReleaseInfo) {
+        if (_updateDownloadState.value is UpdateDownloadState.Downloading) return
+        if (release.apkDownloadUrl.isNullOrBlank()) {
+            _updateDownloadState.value = UpdateDownloadState.Error("This release does not have an .apk file attached.")
+            return
+        }
+        val appContext = getApplication<Application>()
+        _updateDownloadState.value = UpdateDownloadState.Downloading(
+            tagName = release.tagName,
+            progressPercent = 0,
+            bytesRead = 0L,
+            totalBytes = release.apkSizeBytes ?: -1L
+        )
+        viewModelScope.launch {
+            val result = GitHubUpdateChecker.downloadApk(appContext, release) { progress ->
+                _updateDownloadState.value = progress
+            }
+            result.fold(
+                onSuccess = { apkFile ->
+                    if (GitHubUpdateChecker.canRequestPackageInstalls(appContext)) {
+                        val launched = GitHubUpdateChecker.installApk(appContext, apkFile)
+                        _updateDownloadState.value = if (launched) {
+                            UpdateDownloadState.InstallerOpened(apkFile, release.tagName)
+                        } else {
+                            UpdateDownloadState.Error("Could not launch the Android installer.")
+                        }
+                    } else {
+                        _updateDownloadState.value = UpdateDownloadState.NeedsInstallPermission(
+                            apkFile = apkFile,
+                            tagName = release.tagName
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _updateDownloadState.value = UpdateDownloadState.Error(
+                        err.message ?: "Download failed."
+                    )
+                }
+            )
+        }
+    }
+
+    fun installDownloadedUpdate() {
+        val current = _updateDownloadState.value
+        val (apkFile, tagName) = when (current) {
+            is UpdateDownloadState.ReadyToInstall -> current.apkFile to current.tagName
+            is UpdateDownloadState.NeedsInstallPermission -> current.apkFile to current.tagName
+            is UpdateDownloadState.InstallerOpened -> current.apkFile to current.tagName
+            else -> return
+        }
+        val appContext = getApplication<Application>()
+        if (!apkFile.exists()) {
+            _updateDownloadState.value = UpdateDownloadState.Error("Downloaded APK is missing. Tap Download & Install again.")
+            return
+        }
+        if (!GitHubUpdateChecker.canRequestPackageInstalls(appContext)) {
+            _updateDownloadState.value = UpdateDownloadState.NeedsInstallPermission(apkFile, tagName)
+            GitHubUpdateChecker.openInstallUnknownAppsSettings(appContext)
+            return
+        }
+        val launched = GitHubUpdateChecker.installApk(appContext, apkFile)
+        _updateDownloadState.value = if (launched) {
+            UpdateDownloadState.InstallerOpened(apkFile, tagName)
+        } else {
+            UpdateDownloadState.Error("Could not launch the Android installer.")
+        }
+    }
+
+    fun refreshInstallPermissionState() {
+        val current = _updateDownloadState.value
+        if (current is UpdateDownloadState.NeedsInstallPermission) {
+            val appContext = getApplication<Application>()
+            if (GitHubUpdateChecker.canRequestPackageInstalls(appContext)) {
+                _updateDownloadState.value = UpdateDownloadState.ReadyToInstall(
+                    apkFile = current.apkFile,
+                    tagName = current.tagName
+                )
+            }
         }
     }
 

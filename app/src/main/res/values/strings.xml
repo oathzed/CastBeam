@@ -320,4 +320,34 @@
     <string name="tv_notif_channel_name">TV Companion</string>
     <string name="tv_notif_channel_desc">Listens on your home Wi-Fi so your phone can automatically open Kodi</string>
     <string name="tv_notif_running">Ready to wake Kodi when you cast</string>
+
+    <!-- GitHub Releases Updates -->
+    <string name="updates_title">App Updates (GitHub)</string>
+    <string name="updates_desc">Check GitHub Releases for newer APKs and open the download in your browser</string>
+    <string name="updates_current_version">Installed: v%1$s</string>
+    <string name="updates_repo_unset">No GitHub repository set yet</string>
+    <string name="updates_set_repo">Set repo</string>
+    <string name="updates_edit_repo">Edit repo</string>
+    <string name="updates_check_button">Check updates</string>
+    <string name="updates_checking">Checking GitHub…</string>
+    <string name="updates_open_download">Browser</string>
+    <string name="updates_view_release">View Release</string>
+    <string name="updates_download_install">Download &amp; Install</string>
+    <string name="updates_reinstall_latest">Reinstall Latest</string>
+    <string name="updates_downloading">Downloading %1$s…</string>
+    <string name="updates_downloading_pct">Downloading %1$d%% (%2$s)</string>
+    <string name="updates_install_now">Install Update</string>
+    <string name="updates_allow_install">Allow &amp; Install</string>
+    <string name="updates_permission_needed">Allow \"Install unknown apps\" for CastBeam, then tap Install Update.</string>
+    <string name="updates_installer_opened">Installer opened for %1$s.</string>
+    <string name="updates_up_to_date">Up to date (latest: %1$s)</string>
+    <string name="updates_available">New release available: %1$s</string>
+    <string name="updates_no_releases">No published releases found on %1$s yet.</string>
+    <string name="updates_dialog_title">GitHub Repository</string>
+    <string name="updates_dialog_hint">Enter your public repository (e.g. username/CastBeam) or paste its GitHub URL.</string>
+    <string name="updates_repo_label">owner/repo or GitHub URL</string>
+    <string name="updates_note_direct">Downloads the APK directly from GitHub Releases and opens the Android installer in one tap.</string>
+    <string name="updates_no_browser">No browser app found to open this link.</string>
+    <string name="updates_no_apk_asset">This release does not have an .apk file attached.</string>
+    <string name="updates_install_failed">Could not launch the Android installer.</string>
 </resources>

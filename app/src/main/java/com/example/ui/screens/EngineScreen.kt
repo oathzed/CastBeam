@@ -41,8 +41,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.components.AddKodiDialog
+import com.example.ui.components.AppUpdatesCard
 import com.example.ui.components.GradientSlider
 import com.example.ui.theme.AppIcons
+import com.example.update.GitHubReleaseInfo
+import com.example.update.UpdateCheckResult
+import com.example.update.UpdateDownloadState
 import com.example.vlc.CastEngineSettings
 import com.example.vlc.CastEngineSnapshot
 import com.example.vlc.ChromecastVideoMode
@@ -78,6 +82,14 @@ fun EngineScreen(
         onResult: (Boolean, String?) -> Unit
     ) -> Unit = { _, _, _, _, _, cb -> cb(false, "Unavailable") },
     onRemoveKodiDevice: (String) -> Unit = {},
+    githubUpdateRepo: String = "",
+    updateCheckResult: UpdateCheckResult = UpdateCheckResult.Idle,
+    updateDownloadState: UpdateDownloadState = UpdateDownloadState.Idle,
+    onSaveGithubUpdateRepo: (String, (Boolean, String?) -> Unit) -> Unit = { _, cb -> cb(false, "Unavailable") },
+    onCheckForAppUpdates: () -> Unit = {},
+    onDownloadAndInstallUpdate: (GitHubReleaseInfo) -> Unit = {},
+    onInstallDownloadedUpdate: () -> Unit = {},
+    onRefreshInstallPermission: () -> Unit = {},
     bottomPadding: PaddingValues,
     modifier: Modifier = Modifier
 ) {
@@ -391,6 +403,19 @@ fun EngineScreen(
                         }
                     }
                 }
+            }
+
+            item(key = "app_updates") {
+                AppUpdatesCard(
+                    repo = githubUpdateRepo,
+                    result = updateCheckResult,
+                    downloadState = updateDownloadState,
+                    onSaveRepo = onSaveGithubUpdateRepo,
+                    onCheckUpdates = onCheckForAppUpdates,
+                    onDownloadAndInstall = onDownloadAndInstallUpdate,
+                    onInstallDownloadedApk = onInstallDownloadedUpdate,
+                    onRefreshInstallPermission = onRefreshInstallPermission
+                )
             }
 
             item(key = "hw_decode") {

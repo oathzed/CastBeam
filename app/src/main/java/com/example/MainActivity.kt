@@ -176,6 +176,9 @@ private fun CastBeamApp(viewModel: CastBeamViewModel) {
     val browserHistory by viewModel.browserHistory.collectAsStateWithLifecycle()
     val adBlockEnabled by viewModel.adBlockEnabled.collectAsStateWithLifecycle()
     val savedKodiDevices by viewModel.savedKodiDevices.collectAsStateWithLifecycle()
+    val githubUpdateRepo by viewModel.githubUpdateRepo.collectAsStateWithLifecycle()
+    val updateCheckResult by viewModel.updateCheckResult.collectAsStateWithLifecycle()
+    val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
     val adBlockStats by viewModel.adBlockStats.collectAsStateWithLifecycle()
 
     val savedUrls = remember(allEntries) {
@@ -542,6 +545,14 @@ private fun CastBeamApp(viewModel: CastBeamViewModel) {
                                     savedKodiDevices = savedKodiDevices,
                                     onAddKodiDevice = viewModel::testAndSaveKodiDevice,
                                     onRemoveKodiDevice = viewModel::removeKodiDevice,
+                                    githubUpdateRepo = githubUpdateRepo,
+                                    updateCheckResult = updateCheckResult,
+                                    updateDownloadState = updateDownloadState,
+                                    onSaveGithubUpdateRepo = viewModel::saveGithubUpdateRepo,
+                                    onCheckForAppUpdates = { viewModel.checkForAppUpdates() },
+                                    onDownloadAndInstallUpdate = viewModel::downloadAndInstallUpdate,
+                                    onInstallDownloadedUpdate = viewModel::installDownloadedUpdate,
+                                    onRefreshInstallPermission = viewModel::refreshInstallPermissionState,
                                     bottomPadding = contentPadding
                                 )
                             }

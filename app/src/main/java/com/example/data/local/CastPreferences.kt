@@ -47,6 +47,7 @@ class CastPreferences(private val context: Context) {
         val AD_BLOCK_ENABLED = booleanPreferencesKey("adblock_enabled")
         val CHROMECAST_VIDEO_MODE = stringPreferencesKey("chromecast_video_mode")
         val SAVED_KODI_DEVICES = stringPreferencesKey("saved_kodi_devices_json")
+        val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
     }
 
     val engineSettings: Flow<CastEngineSettings> = context.castDataStore.data.map { prefs ->
@@ -98,6 +99,10 @@ class CastPreferences(private val context: Context) {
 
     val savedKodiDevices: Flow<List<SavedKodiDevice>> = context.castDataStore.data.map { prefs ->
         KodiDeviceStore.decode(prefs[Keys.SAVED_KODI_DEVICES])
+    }
+
+    val githubUpdateRepo: Flow<String> = context.castDataStore.data.map { prefs ->
+        prefs[Keys.GITHUB_UPDATE_REPO].orEmpty()
     }
 
     suspend fun setQuality(quality: TranscodeQuality) {
@@ -160,5 +165,9 @@ class CastPreferences(private val context: Context) {
     suspend fun saveKodiDevices(devices: List<SavedKodiDevice>) {
         val encoded = KodiDeviceStore.encode(devices)
         context.castDataStore.edit { it[Keys.SAVED_KODI_DEVICES] = encoded }
+    }
+
+    suspend fun setGithubUpdateRepo(repo: String) {
+        context.castDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = repo.trim() }
     }
 }

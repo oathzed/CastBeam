@@ -2,10 +2,26 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish APK as a GitHub Release'
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Optional tag name (defaults to v<versionName>.<run_number>)'
+        required: false
+        type: string
+        default: ''
   push:
     branches:
       - main
       - master
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
   build-debug-apk:
@@ -57,3 +73,26 @@ jobs:
           name: CastBeam-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts || echo "0.0")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="v${VERSION_NAME}.${GITHUB_RUN_NUMBER}"
+          fi
+          cp app/build/outputs/apk/debug/app-debug.apk CastBeam-${TAG}.apk
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "CastBeam-${TAG}.apk" --clobber
+          else
+            gh release create "$TAG" "CastBeam-${TAG}.apk" \
+              --title "CastBeam ${TAG}" \
+              --notes "Automated debug APK build from workflow run #${GITHUB_RUN_NUMBER}." \
+              --latest
+          fi

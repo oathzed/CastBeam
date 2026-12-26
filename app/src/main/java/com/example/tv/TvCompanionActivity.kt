@@ -39,11 +39,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.local.CastPreferences
+import com.example.ui.components.AppUpdatesCard
 import com.example.ui.theme.AppIcons
 import com.example.ui.theme.CastBeamTheme
+import com.example.update.GitHubReleaseInfo
+import com.example.update.GitHubUpdateChecker
+import com.example.update.UpdateCheckResult
+import com.example.update.UpdateDownloadState
 import com.example.vlc.ThemeMode
+import kotlinx.coroutines.launch
 
 /**
  * Android TV / NVIDIA Shield TV Leanback launcher activity.
@@ -59,9 +70,126 @@ class TvCompanionActivity : ComponentActivity() {
 
         setContent {
             CastBeamTheme(themeMode = ThemeMode.DARK) {
+                val preferences = remember { CastPreferences(applicationContext) }
+                val scope = rememberCoroutineScope()
                 val status by TvCompanionServer.status.collectAsStateWithLifecycle()
+                val githubRepo by preferences.githubUpdateRepo.collectAsStateWithLifecycle(initialValue = "")
+                var updateResult by remember { mutableStateOf<UpdateCheckResult>(UpdateCheckResult.Idle) }
+                var downloadState by remember { mutableStateOf<UpdateDownloadState>(UpdateDownloadState.Idle) }
+
                 TvCompanionScreen(
                     status = status,
+                    githubRepo = githubRepo,
+                    updateResult = updateResult,
+                    downloadState = downloadState,
+                    onSaveRepo = { rawInput, onResult ->
+                        val trimmed = rawInput.trim()
+                        if (trimmed.isEmpty()) {
+                            scope.launch {
+                                preferences.setGithubUpdateRepo("")
+                                updateResult = UpdateCheckResult.Idle
+                                downloadState = UpdateDownloadState.Idle
+                                onResult(true, null)
+                            }
+                        } else {
+                            val normalized = GitHubUpdateChecker.normalizeRepo(trimmed)
+                            if (normalized == null) {
+                                onResult(false, "Enter a valid GitHub repo like owner/repo or its GitHub URL.")
+                            } else {
+                                scope.launch {
+                                    preferences.setGithubUpdateRepo(normalized)
+                                    updateResult = UpdateCheckResult.Checking
+                                    downloadState = UpdateDownloadState.Idle
+                                    onResult(true, null)
+                                    updateResult = GitHubUpdateChecker.fetchLatestRelease(normalized)
+                                }
+                            }
+                        }
+                    },
+                    onCheckUpdates = {
+                        if (githubRepo.isBlank()) {
+                            updateResult = UpdateCheckResult.Error("Set a GitHub repository first.")
+                        } else if (updateResult !is UpdateCheckResult.Checking) {
+                            updateResult = UpdateCheckResult.Checking
+                            downloadState = UpdateDownloadState.Idle
+                            scope.launch {
+                                updateResult = GitHubUpdateChecker.fetchLatestRelease(githubRepo)
+                            }
+                        }
+                    },
+                    onDownloadAndInstall = { release ->
+                        if (downloadState !is UpdateDownloadState.Downloading) {
+                            if (release.apkDownloadUrl.isNullOrBlank()) {
+                                downloadState = UpdateDownloadState.Error("This release does not have an .apk file attached.")
+                            } else {
+                                downloadState = UpdateDownloadState.Downloading(
+                                    tagName = release.tagName,
+                                    progressPercent = 0,
+                                    bytesRead = 0L,
+                                    totalBytes = release.apkSizeBytes ?: -1L
+                                )
+                                scope.launch {
+                                    val result = GitHubUpdateChecker.downloadApk(
+                                        applicationContext,
+                                        release
+                                    ) { progress ->
+                                        downloadState = progress
+                                    }
+                                    result.fold(
+                                        onSuccess = { apkFile ->
+                                            if (GitHubUpdateChecker.canRequestPackageInstalls(applicationContext)) {
+                                                val ok = GitHubUpdateChecker.installApk(applicationContext, apkFile)
+                                                downloadState = if (ok) {
+                                                    UpdateDownloadState.InstallerOpened(apkFile, release.tagName)
+                                                } else {
+                                                    UpdateDownloadState.Error("Could not launch the Android installer.")
+                                                }
+                                            } else {
+                                                downloadState = UpdateDownloadState.NeedsInstallPermission(
+                                                    apkFile = apkFile,
+                                                    tagName = release.tagName
+                                                )
+                                            }
+                                        },
+                                        onFailure = { err ->
+                                            downloadState = UpdateDownloadState.Error(
+                                                err.message ?: "Download failed."
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    onInstallDownloadedApk = {
+                        val (apkFile, tagName) = when (val cur = downloadState) {
+                            is UpdateDownloadState.ReadyToInstall -> cur.apkFile to cur.tagName
+                            is UpdateDownloadState.NeedsInstallPermission -> cur.apkFile to cur.tagName
+                            is UpdateDownloadState.InstallerOpened -> cur.apkFile to cur.tagName
+                            else -> return@TvCompanionScreen
+                        }
+                        if (!apkFile.exists()) {
+                            downloadState = UpdateDownloadState.Error("Downloaded APK is missing. Tap Download & Install again.")
+                        } else if (!GitHubUpdateChecker.canRequestPackageInstalls(applicationContext)) {
+                            downloadState = UpdateDownloadState.NeedsInstallPermission(apkFile, tagName)
+                            GitHubUpdateChecker.openInstallUnknownAppsSettings(applicationContext)
+                        } else {
+                            val ok = GitHubUpdateChecker.installApk(applicationContext, apkFile)
+                            downloadState = if (ok) {
+                                UpdateDownloadState.InstallerOpened(apkFile, tagName)
+                            } else {
+                                UpdateDownloadState.Error("Could not launch the Android installer.")
+                            }
+                        }
+                    },
+                    onRefreshInstallPermission = {
+                        val cur = downloadState
+                        if (cur is UpdateDownloadState.NeedsInstallPermission &&
+                            GitHubUpdateChecker.canRequestPackageInstalls(applicationContext)
+                        ) {
+                            downloadState = UpdateDownloadState.ReadyToInstall(cur.apkFile, cur.tagName)
+                        }
+                    },
                     onToggleService = {
                         if (status.isRunning) {
                             TvCompanionService.stop(this)
@@ -93,6 +221,14 @@ class TvCompanionActivity : ComponentActivity() {
 @Composable
 private fun TvCompanionScreen(
     status: TvCompanionStatus,
+    githubRepo: String,
+    updateResult: UpdateCheckResult,
+    downloadState: UpdateDownloadState,
+    onSaveRepo: (String, (Boolean, String?) -> Unit) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadAndInstall: (GitHubReleaseInfo) -> Unit,
+    onInstallDownloadedApk: () -> Unit,
+    onRefreshInstallPermission: () -> Unit,
     onToggleService: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onTestLaunchKodi: () -> Unit
@@ -238,6 +374,17 @@ private fun TvCompanionScreen(
                 text = stringResource(R.string.tv_companion_hint),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            AppUpdatesCard(
+                repo = githubRepo,
+                result = updateResult,
+                downloadState = downloadState,
+                onSaveRepo = onSaveRepo,
+                onCheckUpdates = onCheckUpdates,
+                onDownloadAndInstall = onDownloadAndInstall,
+                onInstallDownloadedApk = onInstallDownloadedApk,
+                onRefreshInstallPermission = onRefreshInstallPermission
             )
         }
     }
