@@ -178,6 +178,13 @@ class ExternalCastController(
                     mainHandler.post { onSessionEnded() }
                 }
                 is SoapResult.Success -> {
+                    if (renderer.protocol == CastProtocol.KODI && !renderer.ipAddress.isNullOrBlank()) {
+                        val kodiIp = renderer.ipAddress
+                        // If Kodi was open in the background, ask the TV companion to bring it to the foreground.
+                        Thread {
+                            runCatching { TvCompanionClient.launchKodi(kodiIp) }
+                        }.apply { isDaemon = true }.start()
+                    }
                     if (startTimeMs > 2_000L && !isLiveSession) {
                         when (renderer.protocol) {
                             CastProtocol.DLNA -> renderer.avTransportUrl?.let { url ->
