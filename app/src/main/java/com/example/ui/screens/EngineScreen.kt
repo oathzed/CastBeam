@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -24,23 +25,32 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ui.components.AddKodiDialog
 import com.example.ui.components.GradientSlider
+import com.example.ui.theme.AppIcons
 import com.example.vlc.CastEngineSettings
 import com.example.vlc.CastEngineSnapshot
+import com.example.vlc.ChromecastVideoMode
 import com.example.vlc.HwDecodeMode
+import com.example.vlc.SavedKodiDevice
 import com.example.vlc.ThemeMode
 import com.example.vlc.TranscodeQuality
 import kotlin.math.roundToInt
-import androidx.compose.ui.res.painterResource
-import com.example.ui.theme.AppIcons
 
 @Composable
 fun EngineScreen(
@@ -52,14 +62,26 @@ fun EngineScreen(
     onAudioPassthroughChange: (Boolean) -> Unit,
     onAutoTranscodeChange: (Boolean) -> Unit,
     onHwDecodeSelect: (HwDecodeMode) -> Unit,
+    onChromecastVideoModeSelect: (ChromecastVideoMode) -> Unit = {},
     onNetworkCachingChange: (Int) -> Unit,
     onThemeSelect: (ThemeMode) -> Unit,
     onAdBlockChange: (Boolean) -> Unit = {},
     onRescanDevices: () -> Unit,
     onRequestLocalNetworkPermission: () -> Unit,
+    savedKodiDevices: List<SavedKodiDevice> = emptyList(),
+    onAddKodiDevice: (
+        name: String,
+        host: String,
+        port: String,
+        username: String,
+        password: String,
+        onResult: (Boolean, String?) -> Unit
+    ) -> Unit = { _, _, _, _, _, cb -> cb(false, "Unavailable") },
+    onRemoveKodiDevice: (String) -> Unit = {},
     bottomPadding: PaddingValues,
     modifier: Modifier = Modifier
 ) {
+    var showAddKodiDialog by remember { mutableStateOf(false) }
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
@@ -204,6 +226,173 @@ fun EngineScreen(
                 }
             }
 
+            item(key = "chromecast_compat") {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.42f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(AppIcons.Cast),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column {
+                                Text(
+                                    text = stringResource(R.string.engine_chromecast_compat_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = stringResource(R.string.engine_chromecast_compat_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            ChromecastVideoMode.entries.forEachIndexed { index, mode ->
+                                SegmentedButton(
+                                    selected = settings.chromecastVideoMode == mode,
+                                    onClick = { onChromecastVideoModeSelect(mode) },
+                                    shape = SegmentedButtonDefaults.itemShape(
+                                        index = index,
+                                        count = ChromecastVideoMode.entries.size
+                                    ),
+                                    modifier = Modifier.testTag("chromecast_mode_${mode.name.lowercase()}"),
+                                    label = {
+                                        Text(
+                                            text = mode.shortLabel,
+                                            maxLines = 1
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "kodi_receivers") {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.42f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_kodi_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(AppIcons.Tv),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.engine_kodi_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = stringResource(R.string.engine_kodi_desc),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            TextButton(
+                                onClick = { showAddKodiDialog = true },
+                                modifier = Modifier.testTag("settings_add_kodi_button")
+                            ) {
+                                Text(stringResource(R.string.kodi_add_button))
+                            }
+                        }
+
+                        if (savedKodiDevices.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.engine_kodi_empty),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                savedKodiDevices.forEach { device ->
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = device.displayName,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = listOfNotNull(
+                                                        "${device.ipAddress}:${device.port}",
+                                                        device.versionLabel
+                                                    ).joinToString(" · "),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { onRemoveKodiDevice(device.id) },
+                                                modifier = Modifier.testTag("settings_remove_kodi_${device.id}")
+                                            ) {
+                                                Icon(
+                                                    painter = painterResource(AppIcons.DeleteOutline),
+                                                    contentDescription = stringResource(R.string.cd_remove_kodi_device),
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item(key = "hw_decode") {
                 Surface(
                     shape = RoundedCornerShape(24.dp),
@@ -320,6 +509,13 @@ fun EngineScreen(
                 }
             }
         }
+    }
+
+    if (showAddKodiDialog) {
+        AddKodiDialog(
+            onTestAndSave = onAddKodiDevice,
+            onDismiss = { showAddKodiDialog = false }
+        )
     }
 }
 

@@ -71,7 +71,7 @@
     <!-- Devices Section & Picker -->
     <string name="devices_section_title">Cast Receivers</string>
     <string name="devices_picker_title">Select Cast Device</string>
-    <string name="devices_picker_subtitle">Chromecast, AirPlay, DLNA (Samsung/LG/Sony), Roku &amp; Fire TV</string>
+    <string name="devices_picker_subtitle">Chromecast, Kodi, AirPlay, DLNA (Samsung/LG/Sony), Roku &amp; Fire TV</string>
     <string name="devices_empty_title">No TVs or receivers found yet</string>
     <string name="devices_empty_body">Make sure your phone and TV are on the same Wi-Fi/LAN network, VPNs are paused, and router AP isolation is off.</string>
     <string name="devices_vpn_warning">VPN detected — pause your VPN so local TVs and streaming boxes can reply.</string>
@@ -84,6 +84,18 @@
     <string name="devices_wifi_offline">Connect to Wi-Fi to discover local TVs and receivers</string>
     <string name="devices_cap_video">Video</string>
     <string name="devices_cap_audio">Audio</string>
+    <string name="kodi_add_button">Add Kodi by IP</string>
+    <string name="kodi_add_subtitle">Connect directly via Kodi HTTP remote control</string>
+    <string name="kodi_dialog_title">Add Kodi Receiver</string>
+    <string name="kodi_dialog_tip">In Kodi, enable Settings → Services → Control → Allow remote control via HTTP (default port 8080).</string>
+    <string name="kodi_field_name">Name (optional)</string>
+    <string name="kodi_field_host">IP address or hostname</string>
+    <string name="kodi_field_port">Port</string>
+    <string name="kodi_field_username">Username (optional)</string>
+    <string name="kodi_field_password">Password (optional)</string>
+    <string name="kodi_action_test_save">Test &amp; Save</string>
+    <string name="kodi_action_testing">Connecting…</string>
+    <string name="cd_remove_kodi_device">Remove saved Kodi device</string>
 
     <!-- Recent & Library -->
     <string name="recent_section_title">Recent Streams</string>
@@ -119,10 +131,15 @@
     <string name="engine_auto_transcode_title">Auto-Transcode Containers</string>
     <string name="engine_auto_transcode_desc">Force VLC conversion options for MKV, AVI, WMV, FLV, and TS files</string>
     <string name="engine_hw_decode_title">Hardware Decoding</string>
-    <string name="engine_hw_decode_desc">Use device MediaCodec accelerator while remuxing or transcoding</string>
+    <string name="engine_hw_decode_desc">Use device MediaCodec accelerator while playing locally on phone</string>
     <string name="engine_hw_auto">Automatic</string>
     <string name="engine_hw_on">Enabled</string>
     <string name="engine_hw_off">Software only</string>
+    <string name="engine_chromecast_compat_title">Chromecast Video Compatibility</string>
+    <string name="engine_chromecast_compat_desc">Auto converts HEVC, AV1, 10-bit &amp; 4K videos to 8-bit H.264 for older Chromecasts so video never turns black. Choose Force H.264 if a TV only plays audio.</string>
+    <string name="engine_kodi_title">Kodi Receivers</string>
+    <string name="engine_kodi_desc">Manage Kodi apps added manually by IP address</string>
+    <string name="engine_kodi_empty">No manually added Kodi devices yet. Devices found automatically on Wi-Fi still appear in the cast picker.</string>
     <string name="engine_cache_title">Network Buffer</string>
     <string name="engine_cache_desc">Increase if remote video URLs stutter during TV playback</string>
     <string name="engine_battery_settings_action">Battery settings</string>
@@ -280,4 +297,27 @@
     <string name="adblock_updating_lists">Updating filter lists…</string>
     <string name="adblock_setting_title">uBlock Origin Adblocker</string>
     <string name="adblock_setting_desc">Block ads, trackers, video pre-rolls, and popups seamlessly in the built-in browser</string>
+
+    <!-- Android TV Companion -->
+    <string name="tv_launcher_label">CastBeam TV</string>
+    <string name="tv_companion_title">CastBeam TV Companion</string>
+    <string name="tv_companion_subtitle">Automatically wakes Kodi on this TV when you cast from your phone</string>
+    <string name="tv_status_listener">Companion Server</string>
+    <string name="tv_status_stopped">Stopped</string>
+    <string name="tv_status_kodi">Kodi App</string>
+    <string name="tv_status_installed">Installed</string>
+    <string name="tv_status_missing">Not installed</string>
+    <string name="tv_status_overlay">Background Launch</string>
+    <string name="tv_status_allowed">Allowed</string>
+    <string name="tv_status_permission_needed">Permission needed</string>
+    <string name="tv_status_activity">Last Event</string>
+    <string name="tv_action_start">Start Companion</string>
+    <string name="tv_action_stop">Stop Companion</string>
+    <string name="tv_action_allow_overlay">Allow Background Launch</string>
+    <string name="tv_action_overlay_settings">Background Settings</string>
+    <string name="tv_action_test_kodi">Test Launch Kodi</string>
+    <string name="tv_companion_hint">Keep Kodi HTTP remote control enabled (Settings → Services → Control, port 8080). Enable Display over other apps so CastBeam can launch Kodi from the background.</string>
+    <string name="tv_notif_channel_name">TV Companion</string>
+    <string name="tv_notif_channel_desc">Listens on your home Wi-Fi so your phone can automatically open Kodi</string>
+    <string name="tv_notif_running">Ready to wake Kodi when you cast</string>
 </resources>

@@ -16,6 +16,9 @@ import com.example.browser.DetectedStream
 import com.example.browser.LocalStreamProxy
 import com.example.browser.StreamResolver
 import com.example.cast.GoogleCastV2Controller
+import com.example.cast.KodiJsonRpcController
+import com.example.cast.SoapResult
+import com.example.cast.VideoCompatibilityInspector
 import com.example.data.CastRepository
 import com.example.data.local.CastBeamDatabase
 import com.example.data.local.CastHistoryEntity
@@ -33,13 +36,18 @@ import com.example.vlc.CastEngineHolder
 import com.example.vlc.CastEngineSettings
 import com.example.vlc.CastEngineSnapshot
 import com.example.vlc.CastProtocol
+import com.example.vlc.ChromecastVideoMode
 import com.example.vlc.DiscoveredRenderer
 import com.example.vlc.HwDecodeMode
+import com.example.vlc.KodiDeviceStore
 import com.example.vlc.PlaybackPhase
 import com.example.vlc.RecentCastDeviceStore
+import com.example.vlc.SavedKodiDevice
 import com.example.vlc.ThemeMode
 import com.example.vlc.TranscodeQuality
 import com.example.vlc.UrlProbeResult
+import com.example.vlc.VideoStreamInfo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -53,6 +61,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.videolan.libvlc.util.VLCVideoLayout
 
 enum class MainTab {
@@ -123,7 +132,9 @@ private data class PendingCastHeaders(
     val referer: String?,
     val origin: String?,
     val userAgent: String?,
-    val cookies: String?
+    val cookies: String?,
+    val codecHint: String? = null,
+    val resolutionPixels: Int? = null
 )
 
 class CastBeamViewModel(application: Application) : AndroidViewModel(application) {
@@ -160,6 +171,9 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
     val adBlockEnabled: StateFlow<Boolean> = preferences.adBlockEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
+    val savedKodiDevices: StateFlow<List<SavedKodiDevice>> = preferences.savedKodiDevices
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val adBlockStats: StateFlow<AdBlockStats> = AdBlockEngine.stats
 
     private val _uiState = MutableStateFlow(CastUiState())
@@ -183,6 +197,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
     // Remembers referer/origin/userAgent/cookies for streams detected in the Browser tab
     // so copying a URL and hitting Preview or Cast on the main page still loads properly.
     private val knownStreamHeaders = LinkedHashMap<String, PendingCastHeaders>(32)
+    private val knownVideoInfo = LinkedHashMap<String, VideoStreamInfo>(32)
 
     init {
         AdBlockEngine.initialize(application)
@@ -197,6 +212,11 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             preferences.recentCastDevices.collect { recentDevices ->
                 vlcEngine.updateRecentCastDevices(recentDevices)
+            }
+        }
+        viewModelScope.launch {
+            preferences.savedKodiDevices.collect { kodiDevices ->
+                vlcEngine.updateManualKodiDevices(kodiDevices)
             }
         }
         viewModelScope.launch {
@@ -543,7 +563,11 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             referer = stream.referer ?: existing?.referer,
             origin = stream.origin ?: existing?.origin,
             userAgent = stream.userAgent ?: existing?.userAgent,
-            cookies = cookies?.takeIf { it.isNotBlank() } ?: existing?.cookies
+            cookies = cookies?.takeIf { it.isNotBlank() } ?: existing?.cookies,
+            codecHint = existing?.codecHint,
+            resolutionPixels = stream.resolution
+                ?.let { Regex("""(\d+)\s*[xX]\s*(\d+)""").find(it)?.groupValues?.getOrNull(2)?.toIntOrNull() }
+                ?: existing?.resolutionPixels
         )
         if (knownStreamHeaders.size >= 64) {
             val firstKey = knownStreamHeaders.keys.firstOrNull()
@@ -835,16 +859,47 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             }
 
             val targetRenderer = if (forceLocal) null else engineSnapshot.value.selectedRenderer
+            val settingsNow = engineSettings.value
             val isLanTv = targetRenderer != null && (
                 targetRenderer.protocol == CastProtocol.DLNA ||
+                    targetRenderer.protocol == CastProtocol.KODI ||
                     targetRenderer.protocol == CastProtocol.ROKU ||
                     targetRenderer.protocol == CastProtocol.AIRPLAY
                 )
 
+            val videoInfo = if (!forceLocal && targetRenderer?.protocol == CastProtocol.CHROMECAST) {
+                VideoCompatibilityInspector.inspect(
+                    url = resolved.url,
+                    extension = resolved.extension,
+                    title = request.title,
+                    codecHint = request.codecHint,
+                    resolutionPixels = request.resolutionPixels,
+                    mimeType = resolved.mimeType ?: request.mimeType,
+                    referer = resolved.referer,
+                    origin = resolved.origin,
+                    userAgent = resolved.userAgent,
+                    cookies = resolved.cookies,
+                    renderer = targetRenderer,
+                    settings = settingsNow
+                )
+            } else {
+                VideoCompatibilityInspector.inferFromHints(
+                    title = request.title,
+                    url = resolved.url,
+                    codecHint = request.codecHint,
+                    resolutionPixels = request.resolutionPixels
+                )
+            }
+
             val canCastDirectLan = targetRenderer != null &&
                 targetRenderer.protocol == CastProtocol.CHROMECAST &&
                 !targetRenderer.ipAddress.isNullOrBlank() &&
-                GoogleCastV2Controller.isSupportedExtension(resolved.extension)
+                VideoCompatibilityInspector.canUseDirectCastV2(
+                    renderer = targetRenderer,
+                    extension = resolved.extension,
+                    settings = settingsNow,
+                    videoInfo = videoInfo
+                )
 
             val playbackUrl = if (resolved.needsProxy) {
                 if (isLanTv) {
@@ -901,7 +956,13 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             if (playbackUrl != resolved.url) {
                 rememberResolvedHeaders(playbackUrl, resolved.url, updatedMeta)
             }
+            rememberVideoInfo(request.url, resolved.url, playbackUrl, info = videoInfo)
 
+            val needsVideoTranscode = VideoCompatibilityInspector.requiresVideoTranscode(
+                renderer = targetRenderer,
+                settings = settingsNow,
+                videoInfo = videoInfo
+            )
             val probe = UrlProbeResult(
                 originalUrl = request.url,
                 resolvedUrl = resolved.url,
@@ -910,7 +971,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                 contentType = resolved.mimeType ?: request.mimeType,
                 contentLengthBytes = null,
                 isLikelyVideo = true,
-                needsTranscode = request.needsTranscode,
+                needsTranscode = request.needsTranscode || needsVideoTranscode,
                 isHlsOrDash = resolved.isPlaylist,
                 probeSucceeded = true
             )
@@ -949,7 +1010,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                 startTimeMs = resumeMs,
                 httpReferer = if (resolved.needsProxy) null else resolved.referer,
                 httpUserAgent = if (resolved.needsProxy) null else resolved.userAgent,
-                httpCookies = if (resolved.needsProxy) null else resolved.cookies
+                httpCookies = if (resolved.needsProxy) null else resolved.cookies,
+                videoInfo = videoInfo
             )
             recordRecentCastDevice(targetRenderer)
 
@@ -983,6 +1045,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             val rendererName = targetRenderer?.displayName
             val isLanTv = targetRenderer != null && (
                 targetRenderer.protocol == CastProtocol.DLNA ||
+                    targetRenderer.protocol == CastProtocol.KODI ||
                     targetRenderer.protocol == CastProtocol.ROKU ||
                     targetRenderer.protocol == CastProtocol.AIRPLAY
                 )
@@ -992,6 +1055,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             val directReferer: String?
             val directUserAgent: String?
             val directCookies: String?
+            val settingsNow = engineSettings.value
+            val videoInfo: VideoStreamInfo
 
             if (LocalStreamProxy.isProxyUrl(initialUrl)) {
                 playbackUrl = initialUrl
@@ -999,6 +1064,14 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                 directReferer = null
                 directUserAgent = null
                 directCookies = null
+                videoInfo = knownVideoInfo[initialUrl]
+                    ?: cachedHeaders?.url?.let { knownVideoInfo[it] }
+                    ?: VideoCompatibilityInspector.inferFromHints(
+                        title = cachedHeaders?.title ?: existingProbe.title,
+                        url = cachedHeaders?.url ?: initialUrl,
+                        codecHint = cachedHeaders?.codecHint,
+                        resolutionPixels = cachedHeaders?.resolutionPixels
+                    )
             } else {
                 val cookies = cachedHeaders?.cookies
                     ?: runCatching { CookieManager.getInstance().getCookie(initialUrl) }.getOrNull()
@@ -1016,10 +1089,41 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                     return@launch
                 }
 
+                val resolvedTitle = cachedHeaders?.title?.takeIf { it.isNotBlank() && it != "Video Stream" }
+                    ?: existingProbe.title
+                videoInfo = if (!forceLocal && targetRenderer?.protocol == CastProtocol.CHROMECAST) {
+                    VideoCompatibilityInspector.inspect(
+                        url = resolved.url,
+                        extension = resolved.extension,
+                        title = resolvedTitle,
+                        codecHint = cachedHeaders?.codecHint,
+                        resolutionPixels = cachedHeaders?.resolutionPixels,
+                        mimeType = resolved.mimeType ?: existingProbe.contentType,
+                        referer = resolved.referer,
+                        origin = resolved.origin,
+                        userAgent = resolved.userAgent,
+                        cookies = resolved.cookies,
+                        renderer = targetRenderer,
+                        settings = settingsNow
+                    )
+                } else {
+                    VideoCompatibilityInspector.inferFromHints(
+                        title = resolvedTitle,
+                        url = resolved.url,
+                        codecHint = cachedHeaders?.codecHint,
+                        resolutionPixels = cachedHeaders?.resolutionPixels
+                    )
+                }
+
                 val canCastDirectLan = targetRenderer != null &&
                     targetRenderer.protocol == CastProtocol.CHROMECAST &&
                     !targetRenderer.ipAddress.isNullOrBlank() &&
-                    GoogleCastV2Controller.isSupportedExtension(resolved.extension)
+                    VideoCompatibilityInspector.canUseDirectCastV2(
+                        renderer = targetRenderer,
+                        extension = resolved.extension,
+                        settings = settingsNow,
+                        videoInfo = videoInfo
+                    )
 
                 playbackUrl = if (resolved.needsProxy) {
                     if (isLanTv) {
@@ -1076,16 +1180,25 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         referer = resolved.referer,
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
-                        cookies = resolved.cookies
+                        cookies = resolved.cookies,
+                        codecHint = cachedHeaders?.codecHint,
+                        resolutionPixels = cachedHeaders?.resolutionPixels
                     )
                     rememberResolvedHeaders(playbackUrl, resolved.url, proxyMeta)
                 }
+                rememberVideoInfo(rawUrl, initialUrl, resolved.url, playbackUrl, info = videoInfo)
 
+                val needsVideoTranscode = VideoCompatibilityInspector.requiresVideoTranscode(
+                    renderer = targetRenderer,
+                    settings = settingsNow,
+                    videoInfo = videoInfo
+                )
                 finalProbe = existingProbe.copy(
                     resolvedUrl = resolved.url,
                     extension = resolved.extension.ifBlank { existingProbe.extension },
                     contentType = resolved.mimeType ?: existingProbe.contentType,
                     isLikelyVideo = true,
+                    needsTranscode = existingProbe.needsTranscode || needsVideoTranscode,
                     isHlsOrDash = resolved.isPlaylist,
                     probeSucceeded = true
                 )
@@ -1129,7 +1242,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                 startTimeMs = resumeMs,
                 httpReferer = directReferer,
                 httpUserAgent = directUserAgent,
-                httpCookies = directCookies
+                httpCookies = directCookies,
+                videoInfo = videoInfo
             )
             recordRecentCastDevice(targetRenderer)
 
@@ -1231,13 +1345,38 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         startBrowserStream(origHeaders, forceLocal = false)
                     } else {
                         startStreamJob?.cancel()
-                        vlcEngine.playUrl(
-                            url = activeUrl,
-                            title = engineSnapshot.value.currentTitle ?: "Video Stream",
-                            extension = engineSnapshot.value.currentExtension,
-                            forceLocal = false,
-                            preserveMetadata = true
-                        )
+                        startStreamJob = viewModelScope.launch {
+                            val title = engineSnapshot.value.currentTitle ?: "Video Stream"
+                            val ext = engineSnapshot.value.currentExtension
+                            val resumeMs = engineSnapshot.value.positionMs.coerceAtLeast(lastObservedLivePosMs)
+                            val videoInfo = knownVideoInfo[activeUrl] ?: if (selectedDevice?.protocol == CastProtocol.CHROMECAST) {
+                                VideoCompatibilityInspector.inspect(
+                                    url = activeUrl,
+                                    extension = ext,
+                                    title = title,
+                                    codecHint = origHeaders?.codecHint,
+                                    resolutionPixels = origHeaders?.resolutionPixels,
+                                    mimeType = origHeaders?.mimeType,
+                                    referer = origHeaders?.referer,
+                                    origin = origHeaders?.origin,
+                                    userAgent = origHeaders?.userAgent,
+                                    cookies = origHeaders?.cookies,
+                                    renderer = selectedDevice,
+                                    settings = engineSettings.value
+                                ).also { rememberVideoInfo(activeUrl, info = it) }
+                            } else {
+                                null
+                            }
+                            vlcEngine.playUrl(
+                                url = activeUrl,
+                                title = title,
+                                extension = ext,
+                                forceLocal = false,
+                                startTimeMs = resumeMs,
+                                preserveMetadata = true,
+                                videoInfo = videoInfo
+                            )
+                        }
                     }
                 }
             }
@@ -1256,6 +1395,73 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                 vlcEngine.updateRecentCastDevices(updated)
                 preferences.saveRecentCastDevices(updated)
             }
+        }
+    }
+
+    fun testAndSaveKodiDevice(
+        nameInput: String,
+        hostInput: String,
+        portInput: String,
+        usernameInput: String,
+        passwordInput: String,
+        onResult: (success: Boolean, errorMessage: String?) -> Unit
+    ) {
+        val host = KodiJsonRpcController.normalizeHost(hostInput)
+        if (!KodiJsonRpcController.isValidHost(host)) {
+            onResult(false, "Enter a valid Kodi IP address or hostname.")
+            return
+        }
+        val port = portInput.trim().ifBlank { KodiJsonRpcController.DEFAULT_PORT.toString() }.toIntOrNull()
+        if (port == null || port !in 1..65535) {
+            onResult(false, "Port must be between 1 and 65535 (default 8080).")
+            return
+        }
+        val user = usernameInput.trim().takeIf { it.isNotEmpty() }
+        val pass = passwordInput.takeIf { it.isNotEmpty() }
+
+        viewModelScope.launch {
+            val probe = withContext(Dispatchers.IO) {
+                KodiJsonRpcController.pingAndGetInfo(
+                    ipAddress = host,
+                    port = port,
+                    username = user,
+                    password = pass
+                )
+            }
+            when (probe) {
+                is SoapResult.Error -> onResult(false, probe.message)
+                is SoapResult.Success -> {
+                    val info = probe.value
+                    val id = KodiDeviceStore.buildId(host, port)
+                    val displayName = nameInput.trim().ifBlank { "Kodi ($host)" }
+                    val newEntry = SavedKodiDevice(
+                        id = id,
+                        displayName = displayName,
+                        ipAddress = host,
+                        port = port,
+                        username = user,
+                        password = pass,
+                        versionLabel = info.versionLabel
+                    )
+                    val existing = preferences.savedKodiDevices.first()
+                    val updated = listOf(newEntry) + existing.filterNot { it.id == id }
+                    vlcEngine.updateManualKodiDevices(updated)
+                    preferences.saveKodiDevices(updated)
+                    onResult(true, null)
+                }
+            }
+        }
+    }
+
+    fun removeKodiDevice(id: String) {
+        viewModelScope.launch {
+            val existing = preferences.savedKodiDevices.first()
+            val updated = existing.filterNot { it.id == id }
+            if (engineSnapshot.value.selectedRenderer?.id == id) {
+                vlcEngine.selectRendererById(null)
+            }
+            vlcEngine.updateManualKodiDevices(updated)
+            preferences.saveKodiDevices(updated)
         }
     }
 
@@ -1458,6 +1664,10 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
 
     fun setHwDecodeMode(mode: HwDecodeMode) {
         viewModelScope.launch { preferences.setHwDecodeMode(mode) }
+    }
+
+    fun setChromecastVideoMode(mode: ChromecastVideoMode) {
+        viewModelScope.launch { preferences.setChromecastVideoMode(mode) }
     }
 
     fun setNetworkCachingMs(ms: Int) {
@@ -1798,6 +2008,9 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
         }
 
         val headerLookup = stream.headers.entries.associate { it.key.lowercase() to it.value }
+        val combinedHint = listOfNotNull(stream.codecHint, stream.subtitle, stream.title)
+            .joinToString(" ")
+            .takeIf { it.isNotBlank() }
         val request = PendingCastHeaders(
             url = directUrl,
             title = displayTitle,
@@ -1808,7 +2021,9 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             referer = headerLookup["referer"] ?: headerLookup["referrer"],
             origin = headerLookup["origin"],
             userAgent = headerLookup["user-agent"],
-            cookies = headerLookup["cookie"]
+            cookies = headerLookup["cookie"],
+            codecHint = combinedHint,
+            resolutionPixels = stream.resolutionPixels.takeIf { it > 0 }
         )
         rememberResolvedHeaders(directUrl, directUrl, request)
         dismissStremioStreamsSheet()
@@ -1879,10 +2094,16 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
 
         val headers = knownStreamHeaders[freshest.url]
         val targetRenderer = engineSnapshot.value.selectedRenderer
+        val hintInfo = knownVideoInfo[currentUrl] ?: knownVideoInfo[freshest.url]
         val canCastLan = targetRenderer != null &&
             targetRenderer.protocol == CastProtocol.CHROMECAST &&
             !targetRenderer.ipAddress.isNullOrBlank() &&
-            GoogleCastV2Controller.isSupportedExtension(extLower)
+            VideoCompatibilityInspector.canUseDirectCastV2(
+                renderer = targetRenderer,
+                extension = extLower,
+                settings = engineSettings.value,
+                videoInfo = hintInfo
+            )
         val hasHeaders = headers != null && (
             !headers.referer.isNullOrBlank() ||
                 !headers.origin.isNullOrBlank() ||
@@ -1924,6 +2145,16 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             rememberResolvedHeaders(newUrl, freshest.url, meta)
         }
         return newUrl
+    }
+
+    private fun rememberVideoInfo(vararg urls: String?, info: VideoStreamInfo) {
+        urls.mapNotNull { it?.takeIf { u -> u.isNotBlank() } }.forEach { u ->
+            if (knownVideoInfo.size >= 64) {
+                val firstKey = knownVideoInfo.keys.firstOrNull()
+                if (firstKey != null) knownVideoInfo.remove(firstKey)
+            }
+            knownVideoInfo[u] = info
+        }
     }
 
     // Do NOT release vlcEngine here: CastEngineHolder owns the process-scoped

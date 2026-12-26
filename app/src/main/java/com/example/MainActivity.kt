@@ -175,6 +175,7 @@ private fun CastBeamApp(viewModel: CastBeamViewModel) {
     val browserBookmarks by viewModel.browserBookmarks.collectAsStateWithLifecycle()
     val browserHistory by viewModel.browserHistory.collectAsStateWithLifecycle()
     val adBlockEnabled by viewModel.adBlockEnabled.collectAsStateWithLifecycle()
+    val savedKodiDevices by viewModel.savedKodiDevices.collectAsStateWithLifecycle()
     val adBlockStats by viewModel.adBlockStats.collectAsStateWithLifecycle()
 
     val savedUrls = remember(allEntries) {
@@ -532,11 +533,15 @@ private fun CastBeamApp(viewModel: CastBeamViewModel) {
                                     onAudioPassthroughChange = viewModel::setAudioPassthrough,
                                     onAutoTranscodeChange = viewModel::setAutoTranscode,
                                     onHwDecodeSelect = viewModel::setHwDecodeMode,
+                                    onChromecastVideoModeSelect = viewModel::setChromecastVideoMode,
                                     onNetworkCachingChange = viewModel::setNetworkCachingMs,
                                     onThemeSelect = viewModel::setThemeMode,
                                     onAdBlockChange = viewModel::setAdBlockEnabled,
                                     onRescanDevices = viewModel::rescanDevices,
                                     onRequestLocalNetworkPermission = requestLocalNetworkPermission,
+                                    savedKodiDevices = savedKodiDevices,
+                                    onAddKodiDevice = viewModel::testAndSaveKodiDevice,
+                                    onRemoveKodiDevice = viewModel::removeKodiDevice,
                                     bottomPadding = contentPadding
                                 )
                             }
@@ -719,6 +724,7 @@ private fun CastBeamApp(viewModel: CastBeamViewModel) {
                     onRescan = viewModel::rescanDevices,
                     onRequestLocalNetworkPermission = requestLocalNetworkPermission,
                     onOpenAppSettings = openAppSettings,
+                    onAddKodiDevice = viewModel::testAndSaveKodiDevice,
                     onDismiss = viewModel::dismissDevicePicker
                 )
             }

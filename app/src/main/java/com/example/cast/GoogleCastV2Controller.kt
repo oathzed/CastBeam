@@ -96,6 +96,15 @@ class GoogleCastV2Controller(
     private var lastStatusUpdateAtMs = 0L
 
     @Volatile
+    private var pendingSeekTargetMs = -1L
+
+    @Volatile
+    private var pendingSeekOriginMs = -1L
+
+    @Volatile
+    private var pendingSeekHoldUntilMs = 0L
+
+    @Volatile
     private var userStopped = false
 
     private var heartbeatFuture: ScheduledFuture<*>? = null
@@ -132,7 +141,10 @@ class GoogleCastV2Controller(
         lastKnownDurationMs = 0L
         lastKnownPositionMs = startTimeMs.coerceAtLeast(0L)
         lastStatusUpdateAtMs = 0L
-        isLiveSession = isLiveHint || ext == "m3u8"
+        pendingSeekTargetMs = -1L
+        pendingSeekOriginMs = -1L
+        pendingSeekHoldUntilMs = 0L
+        isLiveSession = isLiveHint
         currentPhase = PlaybackPhase.OPENING
         loadRequestId = -1
         launchRequestId = -1
@@ -360,13 +372,39 @@ class GoogleCastV2Controller(
             val durationSec = mediaObj.optDouble("duration", -1.0)
             if (durationSec > 0.0 && durationSec.isFinite()) {
                 lastKnownDurationMs = (durationSec * 1000.0).toLong()
+                isLiveSession = false
             }
         }
 
         val currentTimeSec = s.optDouble("currentTime", -1.0)
         if (currentTimeSec >= 0.0 && currentTimeSec.isFinite()) {
-            lastKnownPositionMs = (currentTimeSec * 1000.0).toLong()
-            lastStatusUpdateAtMs = System.currentTimeMillis()
+            val reportedMs = (currentTimeSec * 1000.0).toLong()
+            val nowMs = System.currentTimeMillis()
+            val activeTarget = pendingSeekTargetMs
+            if (activeTarget >= 0L && nowMs < pendingSeekHoldUntilMs) {
+                val distToTarget = kotlin.math.abs(reportedMs - activeTarget)
+                val distToOrigin = if (pendingSeekOriginMs >= 0L) {
+                    kotlin.math.abs(reportedMs - pendingSeekOriginMs)
+                } else {
+                    Long.MAX_VALUE
+                }
+                val settled = distToTarget <= SEEK_SETTLE_TOLERANCE_MS &&
+                    (kotlin.math.abs(activeTarget - pendingSeekOriginMs) <= SEEK_SETTLE_TOLERANCE_MS ||
+                        distToTarget < distToOrigin)
+                if (settled) {
+                    pendingSeekTargetMs = -1L
+                    pendingSeekOriginMs = -1L
+                    pendingSeekHoldUntilMs = 0L
+                    lastKnownPositionMs = reportedMs
+                    lastStatusUpdateAtMs = nowMs
+                }
+            } else {
+                pendingSeekTargetMs = -1L
+                pendingSeekOriginMs = -1L
+                pendingSeekHoldUntilMs = 0L
+                lastKnownPositionMs = reportedMs
+                lastStatusUpdateAtMs = nowMs
+            }
         }
 
         when (playerState) {
@@ -377,7 +415,7 @@ class GoogleCastV2Controller(
                     startStatusPoll(gen)
                 }
                 currentPhase = PlaybackPhase.PLAYING
-                val seekable = !isLiveSession && lastKnownDurationMs > 0L
+                val seekable = !isLiveSession || lastKnownDurationMs > 0L
                 postUpdate(
                     phase = PlaybackPhase.PLAYING,
                     positionMs = lastKnownPositionMs,
@@ -394,7 +432,7 @@ class GoogleCastV2Controller(
                 } else {
                     currentPhase = PlaybackPhase.BUFFERING
                 }
-                val seekable = !isLiveSession && lastKnownDurationMs > 0L
+                val seekable = !isLiveSession || lastKnownDurationMs > 0L
                 postUpdate(
                     phase = currentPhase,
                     positionMs = lastKnownPositionMs,
@@ -411,7 +449,7 @@ class GoogleCastV2Controller(
                     startStatusPoll(gen)
                 }
                 currentPhase = PlaybackPhase.PAUSED
-                val seekable = !isLiveSession && lastKnownDurationMs > 0L
+                val seekable = !isLiveSession || lastKnownDurationMs > 0L
                 postUpdate(
                     phase = PlaybackPhase.PAUSED,
                     positionMs = lastKnownPositionMs,
@@ -525,12 +563,18 @@ class GoogleCastV2Controller(
     fun seekTo(positionMs: Long) {
         val tid = transportId ?: return
         val msid = mediaSessionId ?: return
-        if (isLiveSession) return
+        if (isLiveSession && lastKnownDurationMs <= 0L) return
         val clamped = if (lastKnownDurationMs > 0L) {
             positionMs.coerceIn(0L, lastKnownDurationMs)
         } else {
             positionMs.coerceAtLeast(0L)
         }
+        val nowMs = System.currentTimeMillis()
+        if (pendingSeekTargetMs < 0L || nowMs >= pendingSeekHoldUntilMs) {
+            pendingSeekOriginMs = estimatedPositionMs()
+        }
+        pendingSeekTargetMs = clamped
+        pendingSeekHoldUntilMs = nowMs + SEEK_HOLD_TIMEOUT_MS
         sendAsync(
             sourceId = SENDER_ID,
             destinationId = tid,
@@ -544,12 +588,17 @@ class GoogleCastV2Controller(
                 .toString()
         )
         lastKnownPositionMs = clamped
-        lastStatusUpdateAtMs = System.currentTimeMillis()
+        lastStatusUpdateAtMs = nowMs
         postUpdate(positionMs = clamped)
     }
 
     fun seekBy(deltaMs: Long) {
-        val base = estimatedPositionMs()
+        val nowMs = System.currentTimeMillis()
+        val base = if (pendingSeekTargetMs >= 0L && nowMs < pendingSeekHoldUntilMs) {
+            pendingSeekTargetMs
+        } else {
+            estimatedPositionMs()
+        }
         seekTo(base + deltaMs)
     }
 
@@ -619,8 +668,12 @@ class GoogleCastV2Controller(
     }
 
     private fun estimatedPositionMs(): Long {
+        val nowMs = System.currentTimeMillis()
+        if (pendingSeekTargetMs >= 0L && nowMs < pendingSeekHoldUntilMs) {
+            return pendingSeekTargetMs
+        }
         if (currentPhase == PlaybackPhase.PLAYING && lastStatusUpdateAtMs > 0L) {
-            val delta = (System.currentTimeMillis() - lastStatusUpdateAtMs).coerceAtLeast(0L)
+            val delta = (nowMs - lastStatusUpdateAtMs).coerceAtLeast(0L)
             val est = lastKnownPositionMs + delta
             return if (lastKnownDurationMs > 0L) est.coerceAtMost(lastKnownDurationMs) else est
         }
@@ -711,6 +764,9 @@ class GoogleCastV2Controller(
         heartbeatFuture = null
         statusPollFuture?.cancel(false)
         statusPollFuture = null
+        pendingSeekTargetMs = -1L
+        pendingSeekOriginMs = -1L
+        pendingSeekHoldUntilMs = 0L
         val sock = socket
         socket = null
         outputStream = null
@@ -902,6 +958,8 @@ class GoogleCastV2Controller(
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val SOCKET_READ_TIMEOUT_MS = 20_000
         private const val LOAD_TIMEOUT_SECONDS = 12L
+        private const val SEEK_HOLD_TIMEOUT_MS = 4_000L
+        private const val SEEK_SETTLE_TOLERANCE_MS = 6_000L
         private const val MAX_FRAME_BYTES = 2 * 1024 * 1024
 
         private const val SENDER_ID = "sender-0"

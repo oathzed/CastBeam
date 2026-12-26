@@ -264,7 +264,7 @@ class CastPlaybackService : Service() {
                 PlaybackPhase.ERROR -> PlaybackState.STATE_ERROR
                 else -> PlaybackState.STATE_NONE
             }
-            val canSeek = snapshot.isSeekable && !snapshot.isLiveStream && snapshot.durationMs > 0L
+            val canSeek = !snapshot.isLiveStream && (snapshot.isSeekable || snapshot.durationMs > 0L)
             val actions = PlaybackState.ACTION_PLAY_PAUSE or
                 PlaybackState.ACTION_PLAY or
                 PlaybackState.ACTION_PAUSE or

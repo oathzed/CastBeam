@@ -17,30 +17,41 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.screens.LocalNetworkPermissionCard
 import com.example.ui.screens.RendererDeviceCard
 import com.example.ui.screens.ScanningPulseBadge
 import com.example.ui.screens.formatScanLabel
-import com.example.vlc.CastEngineSnapshot
-import androidx.compose.ui.res.painterResource
 import com.example.ui.theme.AppIcons
+import com.example.vlc.CastEngineSnapshot
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -51,9 +62,18 @@ fun DevicePickerSheet(
     onRescan: () -> Unit,
     onRequestLocalNetworkPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
+    onAddKodiDevice: (
+        name: String,
+        host: String,
+        port: String,
+        username: String,
+        password: String,
+        onResult: (Boolean, String?) -> Unit
+    ) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showAddKodiDialog by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -214,6 +234,58 @@ fun DevicePickerSheet(
                 }
             }
 
+            Surface(
+                onClick = { showAddKodiDialog = true },
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("add_kodi_device_button")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(AppIcons.Add),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.kodi_add_button),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.kodi_add_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        painter = painterResource(AppIcons.ChevronRight),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             val isLocalSelected = engine.selectedRenderer == null
@@ -283,4 +355,172 @@ fun DevicePickerSheet(
             }
         }
     }
+
+    if (showAddKodiDialog) {
+        AddKodiDialog(
+            onTestAndSave = { name, host, port, username, password, onResult ->
+                onAddKodiDevice(name, host, port, username, password, onResult)
+            },
+            onDismiss = { showAddKodiDialog = false }
+        )
+    }
+}
+
+@Composable
+fun AddKodiDialog(
+    onTestAndSave: (
+        name: String,
+        host: String,
+        port: String,
+        username: String,
+        password: String,
+        onResult: (Boolean, String?) -> Unit
+    ) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var host by remember { mutableStateOf("") }
+    var port by remember { mutableStateOf("8080") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var isTesting by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isTesting) onDismiss() },
+        title = { Text(stringResource(R.string.kodi_dialog_title)) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.kodi_dialog_tip),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(stringResource(R.string.kodi_field_name)) },
+                    singleLine = true,
+                    enabled = !isTesting,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("kodi_name_input")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = host,
+                        onValueChange = {
+                            host = it
+                            errorMessage = null
+                        },
+                        label = { Text(stringResource(R.string.kodi_field_host)) },
+                        placeholder = { Text("192.168.1.50") },
+                        singleLine = true,
+                        enabled = !isTesting,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("kodi_host_input")
+                    )
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = {
+                            port = it.filter { ch -> ch.isDigit() }.take(5)
+                            errorMessage = null
+                        },
+                        label = { Text(stringResource(R.string.kodi_field_port)) },
+                        singleLine = true,
+                        enabled = !isTesting,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier
+                            .width(96.dp)
+                            .testTag("kodi_port_input")
+                    )
+                }
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = {
+                        username = it
+                        errorMessage = null
+                    },
+                    label = { Text(stringResource(R.string.kodi_field_username)) },
+                    singleLine = true,
+                    enabled = !isTesting,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("kodi_username_input")
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        errorMessage = null
+                    },
+                    label = { Text(stringResource(R.string.kodi_field_password)) },
+                    singleLine = true,
+                    enabled = !isTesting,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("kodi_password_input")
+                )
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("kodi_error_text")
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    isTesting = true
+                    errorMessage = null
+                    onTestAndSave(name, host, port, username, password) { success, err ->
+                        isTesting = false
+                        if (success) {
+                            onDismiss()
+                        } else {
+                            errorMessage = err ?: "Unable to connect to Kodi."
+                        }
+                    }
+                },
+                enabled = !isTesting && host.isNotBlank(),
+                modifier = Modifier.testTag("kodi_test_save_button")
+            ) {
+                if (isTesting) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.kodi_action_testing))
+                } else {
+                    Text(stringResource(R.string.kodi_action_test_save))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isTesting,
+                modifier = Modifier.testTag("kodi_cancel_button")
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+        modifier = Modifier.testTag("add_kodi_dialog")
+    )
 }

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.castbeam.qkxrwv"
     minSdk = 24
     targetSdk = 37
-    versionCode = 79
-    versionName = "79.0"
+    versionCode = 88
+    versionName = "88.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

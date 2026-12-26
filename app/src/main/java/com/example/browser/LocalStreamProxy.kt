@@ -1,5 +1,6 @@
 package com.example.browser
 
+import android.os.Process
 import android.util.Base64
 import android.util.Log
 import android.webkit.CookieManager
@@ -46,11 +47,19 @@ object LocalStreamProxy {
     )
 
     private const val MAX_SESSIONS = 32
+    private const val MAX_SHORT_URLS_PER_SESSION = 2048
     @Volatile
     private var pinnedSessionId: String? = null
     private val sessions: MutableMap<String, Session> = Collections.synchronizedMap(
         LinkedHashMap<String, Session>(MAX_SESSIONS, 0.75f, true)
     )
+    private val shortUrlMaps: MutableMap<String, MutableMap<String, String>> = Collections.synchronizedMap(
+        LinkedHashMap<String, MutableMap<String, String>>(MAX_SESSIONS, 0.75f, true)
+    )
+    private val reverseUrlMaps: MutableMap<String, MutableMap<String, String>> = Collections.synchronizedMap(
+        LinkedHashMap<String, MutableMap<String, String>>(MAX_SESSIONS, 0.75f, true)
+    )
+    private val urlCounter = java.util.concurrent.atomic.AtomicLong(1L)
     private val executor = Executors.newCachedThreadPool()
 
     @Volatile
@@ -160,7 +169,10 @@ object LocalStreamProxy {
                 while (iterator.hasNext() && sessions.size >= MAX_SESSIONS) {
                     val entry = iterator.next()
                     if (entry.key != pinnedSessionId) {
+                        val removedId = entry.key
                         iterator.remove()
+                        shortUrlMaps.remove(removedId)
+                        reverseUrlMaps.remove(removedId)
                     }
                 }
             }
@@ -253,6 +265,9 @@ object LocalStreamProxy {
         socket.use { sock ->
             try {
                 sock.soTimeout = 30_000
+                sock.tcpNoDelay = true
+                runCatching { sock.sendBufferSize = 256 * 1024 }
+                runCatching { sock.receiveBufferSize = 256 * 1024 }
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
                 val requestLine = reader.readLine() ?: return
                 val parts = requestLine.split(' ')
@@ -272,7 +287,7 @@ object LocalStreamProxy {
                     }
                 }
 
-                val out = BufferedOutputStream(sock.getOutputStream())
+                val out = BufferedOutputStream(sock.getOutputStream(), 64 * 1024)
                 val resolved = resolveTarget(path)
                 if (resolved == null) {
                     writeSimpleError(out, 404, "Not Found")
@@ -287,7 +302,24 @@ object LocalStreamProxy {
                 }
 
                 val isExplicitPlaylistRequest = path.endsWith(".m3u8", ignoreCase = true) ||
-                    targetUrl.lowercase(Locale.US).contains(".m3u8")
+                    session.extension == "m3u8" && path.startsWith("/s/") ||
+                    extractPathExtension(targetUrl) == "m3u8"
+
+                // Kodi's libcurl often sends HEAD before GET. Many live CDNs reject HEAD (403/405),
+                // and unrewritten playlist Content-Length values are wrong after URL rewriting.
+                if (method == "HEAD" && isExplicitPlaylistRequest) {
+                    val headerText = buildString {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Content-Type: application/vnd.apple.mpegurl\r\n")
+                        append("Cache-Control: no-cache\r\n")
+                        appendDlnaHeaders(isLiveOrPlaylist = true)
+                        append("Connection: close\r\n\r\n")
+                    }
+                    out.write(headerText.toByteArray(Charsets.ISO_8859_1))
+                    out.flush()
+                    return
+                }
+
                 val reqBuilder = Request.Builder()
                     .url(targetUrl)
                     .header("Accept", "*/*")
@@ -311,21 +343,29 @@ object LocalStreamProxy {
                     val contentType = resp.header("Content-Type").orEmpty()
                     val lowerCt = contentType.substringBefore(';').trim().lowercase(Locale.US)
                     val isPlaylistCandidate = lowerCt.contains("mpegurl") ||
-                        targetUrl.lowercase(Locale.US).contains(".m3u8") ||
-                        path.endsWith(".m3u8", ignoreCase = true) ||
+                        isExplicitPlaylistRequest ||
                         lowerCt.startsWith("text/") ||
                         lowerCt.isBlank() ||
                         lowerCt == "application/octet-stream"
 
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        Log.w(TAG, "Upstream HTTP ${resp.code} for $method ${path.take(64)} -> ${targetUrl.take(120)}")
+                    }
+
                     val body = resp.body
                     if (method == "HEAD" || body == null) {
+                        val safeCode = if (method == "HEAD" && (resp.code == 403 || resp.code == 405)) 200 else resp.code
+                        val safeMessage = if (safeCode == 200) "OK" else resp.message.ifBlank { "OK" }
+                        val resolvedCt = resolveSegmentContentType(path, contentType)
                         val headerText = buildString {
-                            append("HTTP/1.1 ${resp.code} ${resp.message.ifBlank { "OK" }}\r\n")
-                            if (contentType.isNotBlank()) append("Content-Type: $contentType\r\n")
-                            resp.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
-                            resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
-                            resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
-                            appendDlnaHeaders()
+                            append("HTTP/1.1 $safeCode $safeMessage\r\n")
+                            if (resolvedCt.isNotBlank()) append("Content-Type: $resolvedCt\r\n")
+                            if (safeCode == resp.code) {
+                                resp.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
+                                resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
+                                resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
+                            }
+                            appendDlnaHeaders(isLiveOrPlaylist = isExplicitPlaylistRequest)
                             append("Connection: close\r\n\r\n")
                         }
                         out.write(headerText.toByteArray(Charsets.ISO_8859_1))
@@ -359,7 +399,7 @@ object LocalStreamProxy {
                                 append("Content-Type: application/vnd.apple.mpegurl\r\n")
                                 append("Content-Length: ${payload.size}\r\n")
                                 append("Cache-Control: no-cache\r\n")
-                                appendDlnaHeaders()
+                                appendDlnaHeaders(isLiveOrPlaylist = true)
                                 append("Connection: close\r\n\r\n")
                             }
                             out.write(headerText.toByteArray(Charsets.ISO_8859_1))
@@ -367,13 +407,14 @@ object LocalStreamProxy {
                             out.flush()
                             return
                         } else {
+                            val resolvedCt = resolveSegmentContentType(path, contentType)
                             val headerText = buildString {
                                 append("HTTP/1.1 ${resp.code} ${resp.message.ifBlank { "OK" }}\r\n")
-                                append("Content-Type: ${contentType.ifBlank { "application/octet-stream" }}\r\n")
+                                append("Content-Type: $resolvedCt\r\n")
                                 resp.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
                                 resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
                                 resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
-                                appendDlnaHeaders()
+                                appendDlnaHeaders(isLiveOrPlaylist = false)
                                 append("Connection: close\r\n\r\n")
                             }
                             out.write(headerText.toByteArray(Charsets.ISO_8859_1))
@@ -384,13 +425,14 @@ object LocalStreamProxy {
                         }
                     }
 
+                    val resolvedCt = resolveSegmentContentType(path, contentType)
                     val headerText = buildString {
                         append("HTTP/1.1 ${resp.code} ${resp.message.ifBlank { "OK" }}\r\n")
-                        append("Content-Type: ${contentType.ifBlank { "application/octet-stream" }}\r\n")
+                        append("Content-Type: $resolvedCt\r\n")
                         resp.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
                         resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
                         resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
-                        appendDlnaHeaders()
+                        appendDlnaHeaders(isLiveOrPlaylist = isExplicitPlaylistRequest)
                         append("Connection: close\r\n\r\n")
                     }
                     out.write(headerText.toByteArray(Charsets.ISO_8859_1))
@@ -403,10 +445,68 @@ object LocalStreamProxy {
         }
     }
 
-    private fun StringBuilder.appendDlnaHeaders() {
+    private fun StringBuilder.appendDlnaHeaders(isLiveOrPlaylist: Boolean = false) {
         append("transferMode.dlna.org: Streaming\r\n")
-        append("contentFeatures.dlna.org: DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
+        val op = if (isLiveOrPlaylist) "00" else "01"
+        append("contentFeatures.dlna.org: DLNA.ORG_OP=$op;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n")
         append("Access-Control-Allow-Origin: *\r\n")
+    }
+
+    private fun resolveSegmentContentType(path: String, upstreamContentType: String): String {
+        val lowerPath = path.lowercase(Locale.US)
+        val lowerUpstream = upstreamContentType.substringBefore(';').trim().lowercase(Locale.US)
+        val isMisleading = lowerUpstream.isBlank() ||
+            lowerUpstream == "application/octet-stream" ||
+            lowerUpstream.startsWith("image/") ||
+            lowerUpstream.startsWith("text/")
+        if (isMisleading) {
+            return when {
+                lowerPath.endsWith(".m3u8") -> "application/vnd.apple.mpegurl"
+                lowerPath.endsWith(".ts") || lowerPath.endsWith(".m2ts") -> "video/mp2t"
+                lowerPath.endsWith(".m4s") -> "video/iso.segment"
+                lowerPath.endsWith(".mp4") -> "video/mp4"
+                lowerPath.endsWith(".aac") -> "audio/aac"
+                lowerPath.endsWith(".mp3") -> "audio/mpeg"
+                lowerPath.endsWith(".vtt") || lowerPath.endsWith(".webvtt") -> "text/vtt"
+                else -> upstreamContentType.ifBlank { "application/octet-stream" }
+            }
+        }
+        return upstreamContentType
+    }
+
+    private fun extractPathExtension(url: String): String {
+        val withoutQuery = url.substringBefore('?').substringBefore('#')
+        val lastSegment = withoutQuery.substringAfterLast('/')
+        if (!lastSegment.contains('.')) return ""
+        return lastSegment.substringAfterLast('.').lowercase(Locale.US)
+    }
+
+    private fun getOrCreateShortToken(sessionId: String, absUrl: String): String {
+        synchronized(shortUrlMaps) {
+            val rev = reverseUrlMaps.getOrPut(sessionId) {
+                LinkedHashMap(64, 0.75f, true)
+            }
+            val existing = rev[absUrl]
+            if (existing != null) return existing
+
+            val fwd = shortUrlMaps.getOrPut(sessionId) {
+                LinkedHashMap(64, 0.75f, true)
+            }
+            if (fwd.size >= MAX_SHORT_URLS_PER_SESSION) {
+                val iterator = fwd.entries.iterator()
+                repeat(128) {
+                    if (iterator.hasNext()) {
+                        val oldest = iterator.next()
+                        rev.remove(oldest.value)
+                        iterator.remove()
+                    }
+                }
+            }
+            val token = "t${java.lang.Long.toString(urlCounter.getAndIncrement(), 36)}"
+            fwd[token] = absUrl
+            rev[absUrl] = token
+            return token
+        }
     }
 
     private fun resolveTarget(path: String): Pair<Session, String>? {
@@ -419,11 +519,18 @@ object LocalStreamProxy {
             }
             "u" -> {
                 if (segments.size < 3) return null
-                val session = sessions[segments[1]] ?: return null
-                val encoded = segments[2].substringBefore('.')
+                val sessionId = segments[1]
+                val session = sessions[sessionId] ?: return null
+                val tokenOrEncoded = segments[2].substringBefore('.')
+                val mappedUrl = synchronized(shortUrlMaps) {
+                    shortUrlMaps[sessionId]?.get(tokenOrEncoded)
+                }
+                if (mappedUrl != null) {
+                    return session to mappedUrl
+                }
                 val decoded = try {
                     String(
-                        Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING),
+                        Base64.decode(tokenOrEncoded, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING),
                         Charsets.UTF_8
                     )
                 } catch (_: Exception) {
@@ -440,6 +547,11 @@ object LocalStreamProxy {
         }
     }
 
+    private val allowedHlsExtensions = setOf(
+        "m3u8", "m3u", "ts", "m2ts", "mts", "m4s", "mp4", "m4a", "m4v",
+        "aac", "mp3", "ac3", "eac3", "vtt", "webvtt", "mkv", "webm"
+    )
+
     private fun rewriteHlsPlaylist(
         content: String,
         baseUrl: String,
@@ -447,26 +559,36 @@ object LocalStreamProxy {
         baseOrigin: String
     ): String {
         val uriAttrRegex = Regex("""URI="([^"]+)"""")
+        val usesInitMap = content.contains("#EXT-X-MAP", ignoreCase = true)
+        var expectVariantPlaylist = false
+        var expectMediaSegment = false
 
-        fun proxify(rawRef: String): String {
+        fun proxify(rawRef: String, forcedSuffix: String? = null): String {
+            val trimmedRef = rawRef.trim().replace(" ", "%20")
             val abs = try {
-                URI(baseUrl).resolve(rawRef.trim()).toString()
+                URI(baseUrl).resolve(trimmedRef).toString()
             } catch (_: Exception) {
-                if (rawRef.startsWith("http", ignoreCase = true)) rawRef.trim() else return rawRef
+                if (trimmedRef.startsWith("http://", ignoreCase = true) ||
+                    trimmedRef.startsWith("https://", ignoreCase = true)
+                ) {
+                    trimmedRef
+                } else {
+                    return rawRef
+                }
             }
-            val encoded = Base64.encodeToString(
-                abs.toByteArray(Charsets.UTF_8),
-                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
-            )
+            if (!abs.startsWith("http://", ignoreCase = true) &&
+                !abs.startsWith("https://", ignoreCase = true)
+            ) {
+                return rawRef
+            }
+            val token = getOrCreateShortToken(sessionId, abs)
+            val ext = extractPathExtension(abs)
             val suffix = when {
-                abs.lowercase(Locale.US).contains(".m3u8") -> ".m3u8"
-                abs.lowercase(Locale.US).contains(".m2ts") -> ".m2ts"
-                abs.lowercase(Locale.US).contains(".ts") -> ".ts"
-                abs.lowercase(Locale.US).contains(".m4s") -> ".m4s"
-                abs.lowercase(Locale.US).contains(".mp4") -> ".mp4"
+                forcedSuffix != null -> forcedSuffix
+                ext in allowedHlsExtensions -> ".$ext"
                 else -> ""
             }
-            return "$baseOrigin/u/$sessionId/$encoded$suffix"
+            return "$baseOrigin/u/$sessionId/$token$suffix"
         }
 
         return content.lines().joinToString("\n") { rawLine ->
@@ -475,11 +597,50 @@ object LocalStreamProxy {
             when {
                 trimmed.isEmpty() -> line
                 trimmed.startsWith("#") -> {
+                    val upper = trimmed.uppercase(Locale.US)
+                    val tagForcedSuffix = when {
+                        upper.startsWith("#EXT-X-MEDIA") -> ".m3u8"
+                        upper.startsWith("#EXT-X-MAP") -> ".mp4"
+                        upper.startsWith("#EXT-X-PART") -> if (usesInitMap) ".m4s" else ".ts"
+                        upper.startsWith("#EXT-X-PRELOAD-HINT") -> if (usesInitMap) ".m4s" else ".ts"
+                        upper.startsWith("#EXT-X-KEY") -> null
+                        else -> null
+                    }
+                    if (upper.startsWith("#EXT-X-STREAM-INF")) {
+                        expectVariantPlaylist = true
+                        expectMediaSegment = false
+                    } else if (upper.startsWith("#EXTINF")) {
+                        expectMediaSegment = true
+                        expectVariantPlaylist = false
+                    }
                     uriAttrRegex.replace(line) { m ->
-                        """URI="${proxify(m.groupValues[1])}""""
+                        val ref = m.groupValues[1]
+                        val refExt = extractPathExtension(ref)
+                        val resolvedSuffix = when {
+                            tagForcedSuffix == ".mp4" && refExt == "m4s" -> ".m4s"
+                            tagForcedSuffix != null && refExt in allowedHlsExtensions && tagForcedSuffix != ".m3u8" -> ".$refExt"
+                            else -> tagForcedSuffix
+                        }
+                        """URI="${proxify(ref, resolvedSuffix)}""""
                     }
                 }
-                else -> proxify(trimmed)
+                else -> {
+                    val urlExt = extractPathExtension(trimmed)
+                    val suffix = when {
+                        expectVariantPlaylist -> ".m3u8"
+                        expectMediaSegment -> when {
+                            urlExt in allowedHlsExtensions -> ".$urlExt"
+                            usesInitMap -> ".m4s"
+                            // FFmpeg's HLS demuxer in Kodi rejects extensionless or disguised (.jpg/.png/.html) chunks.
+                            else -> ".ts"
+                        }
+                        urlExt in allowedHlsExtensions -> ".$urlExt"
+                        else -> ""
+                    }
+                    expectVariantPlaylist = false
+                    expectMediaSegment = false
+                    proxify(trimmed, suffix)
+                }
             }
         }
     }
@@ -498,11 +659,19 @@ object LocalStreamProxy {
     }
 
     private fun pipeStream(input: java.io.InputStream, output: BufferedOutputStream) {
-        val buf = ByteArray(32 * 1024)
-        while (true) {
-            val n = input.read(buf)
-            if (n <= 0) break
-            output.write(buf, 0, n)
+        val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND) }
+        try {
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                output.write(buf, 0, n)
+            }
+        } finally {
+            if (prevPriority != null) {
+                runCatching { Process.setThreadPriority(prevPriority) }
+            }
         }
     }
 

@@ -807,6 +807,7 @@ fun RendererDeviceCard(
                         when (renderer.protocol) {
                             CastProtocol.CHROMECAST -> "Google Cast"
                             CastProtocol.DLNA -> "DLNA / UPnP"
+                            CastProtocol.KODI -> "Kodi JSON-RPC"
                             CastProtocol.ROKU -> "Roku ECP"
                             CastProtocol.AIRPLAY -> "Apple AirPlay"
                             CastProtocol.DIAL -> "DIAL / Fire TV"
@@ -879,6 +880,7 @@ private fun ProtocolBadge(protocol: CastProtocol) {
     val bg = when (protocol) {
         CastProtocol.CHROMECAST -> MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
         CastProtocol.DLNA -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.22f)
+        CastProtocol.KODI -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f)
         CastProtocol.ROKU -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.22f)
         CastProtocol.AIRPLAY -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
         CastProtocol.DIAL -> MaterialTheme.colorScheme.error.copy(alpha = 0.18f)
@@ -886,6 +888,7 @@ private fun ProtocolBadge(protocol: CastProtocol) {
     val fg = when (protocol) {
         CastProtocol.CHROMECAST -> MaterialTheme.colorScheme.primary
         CastProtocol.DLNA -> MaterialTheme.colorScheme.secondary
+        CastProtocol.KODI -> MaterialTheme.colorScheme.onSecondaryContainer
         CastProtocol.ROKU -> MaterialTheme.colorScheme.tertiary
         CastProtocol.AIRPLAY -> MaterialTheme.colorScheme.onPrimaryContainer
         CastProtocol.DIAL -> MaterialTheme.colorScheme.error

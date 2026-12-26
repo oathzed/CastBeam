@@ -17,9 +17,12 @@ import com.example.browser.BrowserTabStore
 import com.example.stremio.StremioAddon
 import com.example.stremio.StremioAddonStore
 import com.example.vlc.CastEngineSettings
+import com.example.vlc.ChromecastVideoMode
 import com.example.vlc.HwDecodeMode
+import com.example.vlc.KodiDeviceStore
 import com.example.vlc.RecentCastDevice
 import com.example.vlc.RecentCastDeviceStore
+import com.example.vlc.SavedKodiDevice
 import com.example.vlc.ThemeMode
 import com.example.vlc.TranscodeQuality
 import kotlinx.coroutines.flow.Flow
@@ -42,6 +45,8 @@ class CastPreferences(private val context: Context) {
         val BROWSER_TABS = stringPreferencesKey("browser_tabs_json")
         val RECENT_CAST_DEVICES = stringPreferencesKey("recent_cast_devices_json")
         val AD_BLOCK_ENABLED = booleanPreferencesKey("adblock_enabled")
+        val CHROMECAST_VIDEO_MODE = stringPreferencesKey("chromecast_video_mode")
+        val SAVED_KODI_DEVICES = stringPreferencesKey("saved_kodi_devices_json")
     }
 
     val engineSettings: Flow<CastEngineSettings> = context.castDataStore.data.map { prefs ->
@@ -54,7 +59,10 @@ class CastPreferences(private val context: Context) {
             hwDecodeMode = prefs[Keys.HW_DECODE]
                 ?.let { runCatching { HwDecodeMode.valueOf(it) }.getOrNull() }
                 ?: HwDecodeMode.AUTO,
-            networkCachingMs = (prefs[Keys.NETWORK_CACHE_MS] ?: 1500).coerceIn(300, 5000)
+            networkCachingMs = (prefs[Keys.NETWORK_CACHE_MS] ?: 1500).coerceIn(300, 5000),
+            chromecastVideoMode = prefs[Keys.CHROMECAST_VIDEO_MODE]
+                ?.let { runCatching { ChromecastVideoMode.valueOf(it) }.getOrNull() }
+                ?: ChromecastVideoMode.AUTO
         )
     }
 
@@ -86,6 +94,10 @@ class CastPreferences(private val context: Context) {
 
     val adBlockEnabled: Flow<Boolean> = context.castDataStore.data.map { prefs ->
         prefs[Keys.AD_BLOCK_ENABLED] ?: true
+    }
+
+    val savedKodiDevices: Flow<List<SavedKodiDevice>> = context.castDataStore.data.map { prefs ->
+        KodiDeviceStore.decode(prefs[Keys.SAVED_KODI_DEVICES])
     }
 
     suspend fun setQuality(quality: TranscodeQuality) {
@@ -139,5 +151,14 @@ class CastPreferences(private val context: Context) {
 
     suspend fun setAdBlockEnabled(enabled: Boolean) {
         context.castDataStore.edit { it[Keys.AD_BLOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setChromecastVideoMode(mode: ChromecastVideoMode) {
+        context.castDataStore.edit { it[Keys.CHROMECAST_VIDEO_MODE] = mode.name }
+    }
+
+    suspend fun saveKodiDevices(devices: List<SavedKodiDevice>) {
+        val encoded = KodiDeviceStore.encode(devices)
+        context.castDataStore.edit { it[Keys.SAVED_KODI_DEVICES] = encoded }
     }
 }

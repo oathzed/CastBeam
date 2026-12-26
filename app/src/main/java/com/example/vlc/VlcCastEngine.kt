@@ -21,6 +21,7 @@ import com.example.cast.ExternalCastController
 import com.example.cast.GoogleCastV2Controller
 import com.example.cast.SsdpDeviceDiscovery
 import com.example.cast.SsdpDiscoveredDevice
+import com.example.cast.VideoCompatibilityInspector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -98,6 +99,11 @@ class VlcCastEngine(context: Context) {
     private var pendingTvOverlayNudgeRunnable: Runnable? = null
     private var isNudgingTvOverlay = false
     private var pendingStartSeekMs: Long = 0L
+    private var appliedStartTimeOnPlay = false
+    private var pendingSeekTargetMs: Long = -1L
+    private var pendingSeekOriginMs: Long = -1L
+    private var seekHoldUntilMs: Long = 0L
+    private var pendingSeekWatchdogRunnable: Runnable? = null
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -123,6 +129,10 @@ class VlcCastEngine(context: Context) {
     private var lastHealthyPlayAtMs = 0L
     private var pendingLiveReconnectRunnable: Runnable? = null
     private var recentCastDevices: List<RecentCastDevice> = emptyList()
+    private var manualKodiDevices: List<SavedKodiDevice> = emptyList()
+    private var lastVideoInfo: VideoStreamInfo? = null
+    private var lastForcedH264Transcode = false
+    private var lastAutoRetryWithH264Url: String? = null
 
     /**
      * Optional hook supplied by the ViewModel so live reconnects can swap in a freshly
@@ -236,7 +246,8 @@ class VlcCastEngine(context: Context) {
                 preserveMetadata = true,
                 httpReferer = lastHttpReferer,
                 httpUserAgent = lastHttpUserAgent,
-                httpCookies = lastHttpCookies
+                httpCookies = lastHttpCookies,
+                videoInfo = lastVideoInfo
             )
         },
         onPlaybackDropped = { reason ->
@@ -351,6 +362,9 @@ class VlcCastEngine(context: Context) {
                 pendingRescanRunnable?.let { mainHandler.removeCallbacks(it) }
                 pendingRescanRunnable = null
                 stopDiscoveryInternal(clearRenderers = false)
+                if (isActivelyStreaming()) {
+                    acquirePlaybackLocks()
+                }
                 _snapshot.update { it.copy(isScanning = false) }
             } else {
                 refreshNetworkAndPermissionState(restartIfNeeded = !isActivelyStreaming())
@@ -519,10 +533,11 @@ class VlcCastEngine(context: Context) {
         val restartNeeded = previous.quality != settings.quality ||
             previous.audioPassthrough != settings.audioPassthrough ||
             previous.hwDecodeMode != settings.hwDecodeMode ||
-            previous.autoTranscodeContainers != settings.autoTranscodeContainers
+            previous.autoTranscodeContainers != settings.autoTranscodeContainers ||
+            previous.chromecastVideoMode != settings.chromecastVideoMode
 
         val url = lastPlaybackUrl
-        val isCasting = activeRendererItem != null || activeNsdDevice != null
+        val isCasting = activeRendererItem != null || activeNsdDevice != null || castV2ActiveForCurrentStream
         val isActive = _snapshot.value.phase in setOf(
             PlaybackPhase.OPENING,
             PlaybackPhase.BUFFERING,
@@ -545,7 +560,8 @@ class VlcCastEngine(context: Context) {
                     preserveMetadata = true,
                     httpReferer = lastHttpReferer,
                     httpUserAgent = lastHttpUserAgent,
-                    httpCookies = lastHttpCookies
+                    httpCookies = lastHttpCookies,
+                    videoInfo = lastVideoInfo
                 )
             }
         }
@@ -759,13 +775,24 @@ class VlcCastEngine(context: Context) {
         }
     }
 
+    fun updateManualKodiDevices(devices: List<SavedKodiDevice>) {
+        mainHandler.post {
+            if (isReleased) return@post
+            if (manualKodiDevices != devices) {
+                manualKodiDevices = devices
+                publishRenderers()
+            }
+        }
+    }
+
     private fun recentUsageRank(renderer: DiscoveredRenderer): Int {
         val idx = RecentCastDeviceStore.findMatchIndex(recentCastDevices, renderer)
         return if (idx >= 0) idx else Int.MAX_VALUE
     }
 
     private fun protocolPriority(protocol: CastProtocol): Int = when (protocol) {
-        CastProtocol.CHROMECAST -> 5
+        CastProtocol.CHROMECAST -> 6
+        CastProtocol.KODI -> 5
         CastProtocol.DLNA -> 4
         CastProtocol.AIRPLAY -> 3
         CastProtocol.ROKU -> 2
@@ -818,9 +845,10 @@ class VlcCastEngine(context: Context) {
         }
 
         // Include Google Cast devices discovered by Android NsdManager even if LibVLC missed them,
-        // and separate out AirPlay and Fire TV Whisperplay endpoints.
+        // and separate out AirPlay, Kodi, and Fire TV Whisperplay endpoints.
         val nsdFireTvList = mutableListOf<NsdCastDevice>()
         val nsdAirPlayList = mutableListOf<NsdCastDevice>()
+        val nsdKodiList = mutableListOf<NsdCastDevice>()
         for (nsd in unmatchedNsd) {
             when (nsd.protocol) {
                 CastProtocol.CHROMECAST -> {
@@ -841,6 +869,7 @@ class VlcCastEngine(context: Context) {
                     )
                 }
                 CastProtocol.AIRPLAY -> nsdAirPlayList.add(nsd)
+                CastProtocol.KODI -> nsdKodiList.add(nsd)
                 else -> nsdFireTvList.add(nsd)
             }
         }
@@ -906,6 +935,71 @@ class VlcCastEngine(context: Context) {
             if (dialIdx >= 0) {
                 combined[dialIdx] = candidate
             } else if (!dupAirPlay) {
+                combined.add(candidate)
+            }
+        }
+
+        // Add manually configured Kodi devices (always visible even if mDNS isn't broadcast on the LAN).
+        for (manual in manualKodiDevices) {
+            val candidate = DiscoveredRenderer(
+                id = manual.id,
+                name = manual.id,
+                displayName = manual.displayName,
+                type = "kodi",
+                canVideo = true,
+                canAudio = true,
+                source = DiscoverySource.NSD,
+                protocol = CastProtocol.KODI,
+                ipAddress = manual.ipAddress,
+                port = manual.port,
+                modelName = listOfNotNull("Kodi", manual.versionLabel).joinToString(" "),
+                manufacturer = "Kodi",
+                kodiUsername = manual.username,
+                kodiPassword = manual.password,
+                isManual = true
+            )
+            val dialIdx = combined.indexOfFirst {
+                it.protocol == CastProtocol.DIAL &&
+                    !it.ipAddress.isNullOrBlank() &&
+                    it.ipAddress == manual.ipAddress
+            }
+            if (dialIdx >= 0) {
+                combined[dialIdx] = candidate
+            } else {
+                combined.add(candidate)
+            }
+        }
+
+        // Merge NSD-discovered Kodi devices, preserving saved credentials if the same IP was added manually.
+        for (kodi in nsdKodiList) {
+            val dupKodi = combined.any {
+                it.protocol == CastProtocol.KODI &&
+                    !it.ipAddress.isNullOrBlank() &&
+                    it.ipAddress == kodi.ipAddress
+            }
+            if (dupKodi) continue
+            val candidate = DiscoveredRenderer(
+                id = kodi.id,
+                name = kodi.serviceName,
+                displayName = kodi.displayName,
+                type = "kodi",
+                canVideo = kodi.canVideo,
+                canAudio = kodi.canAudio,
+                source = DiscoverySource.NSD,
+                protocol = CastProtocol.KODI,
+                ipAddress = kodi.ipAddress,
+                port = kodi.port,
+                modelName = kodi.modelName,
+                manufacturer = "Kodi"
+            )
+            val dialIdx = combined.indexOfFirst {
+                it.protocol == CastProtocol.DIAL &&
+                    !it.ipAddress.isNullOrBlank() &&
+                    it.ipAddress == kodi.ipAddress
+            }
+            if (dialIdx >= 0) {
+                combined[dialIdx] = candidate
+            } else {
                 combined.add(candidate)
             }
         }
@@ -1176,7 +1270,8 @@ class VlcCastEngine(context: Context) {
         preserveMetadata: Boolean = false,
         httpReferer: String? = null,
         httpUserAgent: String? = null,
-        httpCookies: String? = null
+        httpCookies: String? = null,
+        videoInfo: VideoStreamInfo? = null
     ) {
         if (forceLocal && (activeRendererItem != null || activeNsdDevice != null || activeExternalDevice != null)) {
             selectRendererById(null)
@@ -1248,12 +1343,24 @@ class VlcCastEngine(context: Context) {
         val effectiveReferer = if (!isSameRestartEarly) httpReferer else httpReferer ?: lastHttpReferer
         val effectiveUserAgent = if (!isSameRestartEarly) httpUserAgent else httpUserAgent ?: lastHttpUserAgent
         val effectiveCookies = if (!isSameRestartEarly) httpCookies else httpCookies ?: lastHttpCookies
+        val effectiveVideoInfo = when {
+            videoInfo != null -> videoInfo
+            isSameRestartEarly && lastVideoInfo != null -> lastVideoInfo
+            else -> VideoCompatibilityInspector.inferFromHints(title = title, url = url)
+        }
+        lastVideoInfo = effectiveVideoInfo
+
         val canUseDirectCastV2 = !forceLocal &&
             !wasCastV2Fallback &&
             selectedRenderer != null &&
             selectedRenderer.protocol == CastProtocol.CHROMECAST &&
             !selectedRenderer.ipAddress.isNullOrBlank() &&
-            GoogleCastV2Controller.isSupportedExtension(normalizedExtEarly) &&
+            VideoCompatibilityInspector.canUseDirectCastV2(
+                renderer = selectedRenderer,
+                extension = normalizedExtEarly,
+                settings = currentSettings,
+                videoInfo = effectiveVideoInfo
+            ) &&
             effectiveReferer.isNullOrBlank() &&
             effectiveUserAgent.isNullOrBlank() &&
             effectiveCookies.isNullOrBlank() &&
@@ -1263,6 +1370,8 @@ class VlcCastEngine(context: Context) {
         if (canUseDirectCastV2 && selectedRenderer != null) {
             isInternalReconnect = false
             isCastV2FallbackAttempt = false
+            lastForcedH264Transcode = false
+            lastAutoRetryWithH264Url = null
             userRequestedStop = false
             cancelLiveReconnect()
             cancelTvOverlayNudge()
@@ -1299,10 +1408,10 @@ class VlcCastEngine(context: Context) {
                     bufferingPercent = 0f,
                     positionMs = startTimeMs.coerceAtLeast(0L),
                     durationMs = 0L,
-                    isSeekable = false,
+                    isSeekable = true,
                     isMetadataLoading = false,
                     isMetadataParsed = true,
-                    isLiveStream = isAdaptiveEarly,
+                    isLiveStream = false,
                     audioTracks = emptyList(),
                     selectedAudioTrackId = -1,
                     subtitleTracks = emptyList(),
@@ -1318,7 +1427,7 @@ class VlcCastEngine(context: Context) {
                 title = title,
                 extension = normalizedExtEarly,
                 startTimeMs = startTimeMs,
-                isLiveHint = isAdaptiveEarly
+                isLiveHint = false
             )
             return
         }
@@ -1341,10 +1450,19 @@ class VlcCastEngine(context: Context) {
             return
         }
 
+        // When routing through LibVLC on the phone, convert any LAN proxy URL to loopback
+        // so LibVLC pulls locally instead of hairpinning through Wi-Fi.
+        val playbackSourceUrl = if (LocalStreamProxy.isProxyUrl(url)) {
+            LocalStreamProxy.toLoopbackUrl(url)
+        } else {
+            url
+        }
+
         try {
             val normalizedExt = extension.lowercase(Locale.US)
             val isAdaptiveStream = normalizedExt == "m3u8" || normalizedExt == "mpd"
-            val isSameMediaRestart = preserveMetadata && url == lastPlaybackUrl
+            val isSameMediaRestart = preserveMetadata &&
+                (playbackSourceUrl == lastPlaybackUrl || url == lastPlaybackUrl)
             val wasInternalReconnect = isInternalReconnect
             isInternalReconnect = false
             userRequestedStop = false
@@ -1352,14 +1470,16 @@ class VlcCastEngine(context: Context) {
             if (!wasInternalReconnect && !isSameMediaRestart) {
                 liveReconnectAttempts = 0
                 lastHealthyPlayAtMs = 0L
+                lastAutoRetryWithH264Url = null
             }
             isRestartingPlayback = isActivelyStreaming()
-            lastPlaybackUrl = url
+            lastPlaybackUrl = playbackSourceUrl
             lastPlaybackTitle = title
             lastPlaybackExtension = normalizedExt
             hasStartedPlaying = false
             lastObservedTimeMs = startTimeMs.coerceAtLeast(0L)
             pendingStartSeekMs = if (startTimeMs > 2_000L) startTimeMs else 0L
+            cancelSeekWatchdog()
             openingStartedAtMs = System.currentTimeMillis()
 
             if (!isSameMediaRestart) {
@@ -1386,22 +1506,65 @@ class VlcCastEngine(context: Context) {
                 if (!httpCookies.isNullOrBlank()) lastHttpCookies = httpCookies
             }
 
+            val currentRenderer = activeRendererItem?.takeUnless { isNativeReleased(it) }
+            if (activeRendererItem != null && currentRenderer == null) {
+                setActiveRendererItem(null)
+                if (activeNsdDevice == null) {
+                    activeNsdDevice = _snapshot.value.selectedRenderer
+                }
+            }
             val nsdTarget = activeNsdDevice
-            val isCasting = activeRendererItem != null || nsdTarget != null
-            val containerNeedsTranscode = normalizedExt in TRANSCODE_EXTENSIONS
-            val shouldApplyTranscode = isCasting &&
-                (currentSettings.autoTranscodeContainers && containerNeedsTranscode ||
-                    currentSettings.quality != TranscodeQuality.HIGH)
+            val isCasting = currentRenderer != null || nsdTarget != null
+            val selectedSnapRenderer = _snapshot.value.selectedRenderer
+            val chromecastTargetIp = selectedSnapRenderer?.ipAddress
+                ?: nsdTarget?.ipAddress
+                ?: currentRenderer?.let { item ->
+                    val norm = normalizeDeviceName(item.displayName.orEmpty().ifBlank { item.name.orEmpty() })
+                    nsdDevices.values.firstOrNull {
+                        it.protocol == CastProtocol.CHROMECAST && normalizeDeviceName(it.displayName) == norm
+                    }?.ipAddress
+                }
+            val chromecastTargetPort = selectedSnapRenderer?.port
+                ?: nsdTarget?.port
+                ?: 8009
+            val caps = ChromecastCapabilities.forRenderer(selectedSnapRenderer)
+            val isChromecastTarget = isCasting &&
+                (selectedSnapRenderer == null || selectedSnapRenderer.protocol == CastProtocol.CHROMECAST)
+            val needsForcedH264Transcode = isChromecastTarget &&
+                VideoCompatibilityInspector.requiresVideoTranscode(
+                    renderer = selectedSnapRenderer,
+                    settings = currentSettings,
+                    videoInfo = effectiveVideoInfo
+                )
+            lastForcedH264Transcode = needsForcedH264Transcode
 
-            val effectiveNetworkCaching = if (isAdaptiveStream) {
-                maxOf(currentSettings.networkCachingMs, 4_000)
+            val effectiveChromecastQuality = if (!caps.supports4k &&
+                currentSettings.quality == TranscodeQuality.HIGH
+            ) {
+                // High (0) omits maxwidth/maxheight in libvlc chromecast sout; clamp to Medium (1080p)
+                // on 1080p/legacy Chromecasts so fallback encodes never exceed receiver capabilities.
+                TranscodeQuality.MEDIUM.vlcValue
             } else {
-                currentSettings.networkCachingMs
+                currentSettings.quality.vlcValue
             }
 
-            val media = Media(vlc, Uri.parse(url))
+            val containerNeedsTranscode = normalizedExt in TRANSCODE_EXTENSIONS
+            val shouldApplyTranscode = isCasting &&
+                (needsForcedH264Transcode ||
+                    (currentSettings.autoTranscodeContainers && containerNeedsTranscode) ||
+                    currentSettings.quality != TranscodeQuality.HIGH)
+
+            val isHeavyCast = isCasting && (needsForcedH264Transcode || containerNeedsTranscode)
+            val effectiveNetworkCaching = when {
+                isHeavyCast -> maxOf(currentSettings.networkCachingMs, 8_000)
+                isCasting -> maxOf(currentSettings.networkCachingMs, 5_000)
+                isAdaptiveStream -> maxOf(currentSettings.networkCachingMs, 4_000)
+                else -> currentSettings.networkCachingMs
+            }
+
+            val media = Media(vlc, Uri.parse(playbackSourceUrl))
             media.addOption(":network-caching=$effectiveNetworkCaching")
-            media.addOption(":live-caching=${maxOf(currentSettings.networkCachingMs, 4_000)}")
+            media.addOption(":live-caching=${maxOf(effectiveNetworkCaching, 4_000)}")
             if (!isAdaptiveStream || isCasting) {
                 media.addOption(":http-reconnect")
             }
@@ -1411,15 +1574,21 @@ class VlcCastEngine(context: Context) {
                 media.addOption(":adaptive-logic=nearoptimal")
             }
             if (isCasting) {
+                val muxCacheMs = if (isHeavyCast) 8_000 else 5_000
+                media.addOption(":file-caching=$muxCacheMs")
                 media.addOption(":sout-keep")
-                media.addOption(":sout-mux-caching=2500")
-                media.addOption(":sout-chromecast-sout-mux-caching=2500")
+                media.addOption(":sout-mux-caching=$muxCacheMs")
+                media.addOption(":sout-chromecast-sout-mux-caching=$muxCacheMs")
+                // Speed up headless software decoding on phone CPU for high-bitrate (5-13 GB) streams
+                media.addOption(":avcodec-threads=0")
+                media.addOption(":avcodec-fast")
+                media.addOption(":avcodec-skiploopfilter=1")
             }
             lastHttpReferer?.let { media.addOption(":http-referrer=$it") }
             lastHttpUserAgent?.let { media.addOption(":http-user-agent=$it") }
             lastHttpCookies?.let { media.addOption(":http-cookies=$it") }
             media.addOption(":sout-chromecast-audio-passthrough=${currentSettings.audioPassthrough}")
-            media.addOption(":sout-chromecast-conversion-quality=${currentSettings.quality.vlcValue}")
+            media.addOption(":sout-chromecast-conversion-quality=$effectiveChromecastQuality")
             media.addOption(":sout-chromecast-show-perf-warning=0")
             media.addOption(":no-video-title-show")
             media.addOption(":no-osd")
@@ -1443,28 +1612,34 @@ class VlcCastEngine(context: Context) {
                 }
             }
 
-            val canApplyStartTime = !(isAdaptiveStream && parsedDurationMs <= 0L)
-            if (canApplyStartTime && startTimeMs > 2_000L) {
+            val canApplyStartTime = startTimeMs > 2_000L
+            appliedStartTimeOnPlay = canApplyStartTime
+            if (canApplyStartTime) {
                 val startSec = String.format(Locale.US, "%.1f", startTimeMs / 1000.0)
                 media.addOption(":start-time=$startSec")
+                pendingSeekTargetMs = startTimeMs
+                pendingSeekOriginMs = 0L
+                seekHoldUntilMs = System.currentTimeMillis() + 6_500L
+            } else {
+                pendingSeekTargetMs = -1L
+                pendingSeekOriginMs = -1L
+                seekHoldUntilMs = 0L
             }
 
-            when (currentSettings.hwDecodeMode) {
-                HwDecodeMode.AUTO -> media.setHWDecoderEnabled(true, false)
-                HwDecodeMode.ENABLED -> media.setHWDecoderEnabled(true, true)
-                HwDecodeMode.DISABLED -> media.setHWDecoderEnabled(false, false)
+            if (isCasting) {
+                // Headless sout casting has no local Android Surface; MediaCodec opaque surface
+                // frames break VLC sout video transcoding, causing audio-only black-screen casting.
+                media.setHWDecoderEnabled(false, false)
+            } else {
+                when (currentSettings.hwDecodeMode) {
+                    HwDecodeMode.AUTO -> media.setHWDecoderEnabled(true, false)
+                    HwDecodeMode.ENABLED -> media.setHWDecoderEnabled(true, true)
+                    HwDecodeMode.DISABLED -> media.setHWDecoderEnabled(false, false)
+                }
             }
 
             // Cleanly stop any prior LibVLC stream and detach local surface before switching renderer
             // or setting new media, avoiding native vout/sout race crashes.
-            val currentRenderer = activeRendererItem?.takeUnless { isNativeReleased(it) }
-            if (activeRendererItem != null && currentRenderer == null) {
-                setActiveRendererItem(null)
-                if (activeNsdDevice == null) {
-                    activeNsdDevice = _snapshot.value.selectedRenderer
-                }
-            }
-
             if (currentRenderer != null || activeNsdDevice != null) {
                 detachLocalVideoLayout()
             }
@@ -1475,18 +1650,49 @@ class VlcCastEngine(context: Context) {
             } catch (_: Throwable) {
             }
 
-            if (currentRenderer != null) {
+            if (needsForcedH264Transcode && !chromecastTargetIp.isNullOrBlank()) {
+                val is4kSource = (effectiveVideoInfo?.height ?: 0) >= 1440 ||
+                    (effectiveVideoInfo?.width ?: 0) >= 2560
+                val downscaleForCpu = caps.isLegacyHardware && is4kSource
+                val targetMaxW = when {
+                    downscaleForCpu -> 1280
+                    currentSettings.quality == TranscodeQuality.HIGH ||
+                        currentSettings.quality == TranscodeQuality.MEDIUM -> minOf(caps.maxWidth, 1920)
+                    else -> minOf(caps.maxWidth, 1280)
+                }
+                val targetMaxH = when {
+                    downscaleForCpu -> 720
+                    currentSettings.quality == TranscodeQuality.HIGH ||
+                        currentSettings.quality == TranscodeQuality.MEDIUM -> minOf(caps.maxHeight, 1080)
+                    else -> minOf(caps.maxHeight, 720)
+                }
+                val targetVbKbps = when {
+                    downscaleForCpu && currentSettings.quality == TranscodeQuality.HIGH -> 4200
+                    downscaleForCpu -> 3200
+                    currentSettings.quality == TranscodeQuality.HIGH -> 5500
+                    currentSettings.quality == TranscodeQuality.MEDIUM -> 4000
+                    currentSettings.quality == TranscodeQuality.LOW -> 2200
+                    else -> 3800
+                }
+                val maxRateKbps = (targetVbKbps * 1.25f).toInt()
+                val bufSizeKbps = targetVbKbps * 2
+                // Use ultrafast + multi-threading + VBV cap so mobile ARM CPUs keep up in real time
+                // on heavy 5-13 GB HEVC/10-bit/4K streams without starving older Chromecasts.
+                val soutChain = "#transcode{threads=0,vcodec=h264,venc=x264{preset=ultrafast,profile=main,level=4.1,bframes=0,vbv-maxrate=$maxRateKbps,vbv-bufsize=$bufSizeKbps},vb=$targetVbKbps,maxwidth=$targetMaxW,maxheight=$targetMaxH}:chromecast{ip=$chromecastTargetIp,port=$chromecastTargetPort}"
+                Log.i(TAG, "Forcing Chromecast-compatible H.264 transcode: $soutChain")
+                player.setRenderer(null)
+                media.addOption(":sout=$soutChain")
+                media.addOption(":demux-filter=demux_chromecast")
+            } else if (currentRenderer != null) {
                 val rc = try {
                     player.setRenderer(currentRenderer)
                 } catch (_: Throwable) {
                     -1
                 }
                 if (rc != 0) {
-                    val fallbackIp = _snapshot.value.selectedRenderer?.ipAddress
-                    val fallbackPort = _snapshot.value.selectedRenderer?.port ?: 8009
-                    if (!fallbackIp.isNullOrBlank()) {
+                    if (!chromecastTargetIp.isNullOrBlank()) {
                         player.setRenderer(null)
-                        media.addOption(":sout=#chromecast{ip=$fallbackIp,port=$fallbackPort}")
+                        media.addOption(":sout=#chromecast{ip=$chromecastTargetIp,port=$chromecastTargetPort}")
                         media.addOption(":demux-filter=demux_chromecast")
                     } else {
                         throw IllegalStateException("Cast device disconnected before stream started.")
@@ -1519,10 +1725,10 @@ class VlcCastEngine(context: Context) {
                     bufferingPercent = 0f,
                     positionMs = startTimeMs.coerceAtLeast(0L),
                     durationMs = initialDuration,
-                    isSeekable = initialDuration > 0L,
+                    isSeekable = initialDuration > 0L || !isAdaptiveStream,
                     isMetadataLoading = !isSameMediaRestart && !isAdaptiveStream,
                     isMetadataParsed = isSameMediaRestart || isAdaptiveStream,
-                    isLiveStream = isAdaptiveStream,
+                    isLiveStream = false,
                     audioTracks = initialAudio,
                     selectedAudioTrackId = preferredAudioTrackId ?: -1,
                     subtitleTracks = initialSubs,
@@ -1540,7 +1746,7 @@ class VlcCastEngine(context: Context) {
             // Skip competing metadata probe on adaptive HLS/DASH livestreams so we don't open
             // a duplicate connection that can throttle or kick single-session live feeds.
             if (!isSameMediaRestart && !isAdaptiveStream) {
-                startMetadataProbe(vlc, url, normalizedExt)
+                startMetadataProbe(vlc, playbackSourceUrl, normalizedExt)
             }
         } catch (t: Throwable) {
             isRestartingPlayback = false
@@ -1706,6 +1912,10 @@ class VlcCastEngine(context: Context) {
         }
         val player = mediaPlayer ?: return
         isRestartingPlayback = false
+        cancelSeekWatchdog()
+        pendingSeekTargetMs = -1L
+        pendingSeekOriginMs = -1L
+        seekHoldUntilMs = 0L
         cancelTvOverlayNudge()
         stopPlaybackPoll()
         cancelMetadataProbe()
@@ -1726,6 +1936,87 @@ class VlcCastEngine(context: Context) {
         CastPlaybackService.stop(appContext)
     }
 
+    private fun cancelSeekWatchdog() {
+        pendingSeekWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSeekWatchdogRunnable = null
+    }
+
+    private fun isSeekHoldActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        pendingSeekTargetMs >= 0L && nowMs < seekHoldUntilMs
+
+    private fun trySettlePendingSeek(reportedMs: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val target = pendingSeekTargetMs
+        if (target < 0L || nowMs >= seekHoldUntilMs) {
+            if (target >= 0L) {
+                pendingSeekTargetMs = -1L
+                pendingSeekOriginMs = -1L
+                seekHoldUntilMs = 0L
+                cancelSeekWatchdog()
+            }
+            return false
+        }
+        val distToTarget = kotlin.math.abs(reportedMs - target)
+        val distToOrigin = if (pendingSeekOriginMs >= 0L) {
+            kotlin.math.abs(reportedMs - pendingSeekOriginMs)
+        } else {
+            Long.MAX_VALUE
+        }
+        val settled = distToTarget <= 6_000L &&
+            (kotlin.math.abs(target - pendingSeekOriginMs) <= 6_000L || distToTarget < distToOrigin)
+        if (settled) {
+            pendingSeekTargetMs = -1L
+            pendingSeekOriginMs = -1L
+            seekHoldUntilMs = 0L
+            cancelSeekWatchdog()
+            return false
+        }
+        return true
+    }
+
+    private fun scheduleCastSeekFallbackWatchdog(targetMs: Long) {
+        cancelSeekWatchdog()
+        val runnable = Runnable {
+            pendingSeekWatchdogRunnable = null
+            if (isReleased || userRequestedStop || isRestartingPlayback) return@Runnable
+            if (activeExternalDevice != null || castV2ActiveForCurrentStream) return@Runnable
+            val isCasting = activeRendererItem != null || activeNsdDevice != null
+            if (!isCasting || pendingSeekTargetMs != targetMs) return@Runnable
+            val url = lastPlaybackUrl ?: return@Runnable
+            val actualTime: Long = runCatching { mediaPlayer?.time ?: -1L }.getOrDefault(-1L)
+            val distToTarget = if (actualTime >= 0L) kotlin.math.abs(actualTime - targetMs) else Long.MAX_VALUE
+            val distToOrigin = if (actualTime >= 0L && pendingSeekOriginMs >= 0L) {
+                kotlin.math.abs(actualTime - pendingSeekOriginMs)
+            } else {
+                Long.MAX_VALUE
+            }
+            val settled = actualTime >= 0L && distToTarget <= 8_000L &&
+                (kotlin.math.abs(targetMs - pendingSeekOriginMs) <= 8_000L || distToTarget < distToOrigin)
+            if (settled) {
+                pendingSeekTargetMs = -1L
+                pendingSeekOriginMs = -1L
+                seekHoldUntilMs = 0L
+                return@Runnable
+            }
+            Log.w(TAG, "Cast live seek to ${targetMs}ms did not settle (actual=${actualTime}ms); restarting stream at target")
+            playUrl(
+                url = url,
+                title = lastPlaybackTitle,
+                extension = lastPlaybackExtension,
+                forceLocal = false,
+                startTimeMs = targetMs,
+                audioTrackId = preferredAudioTrackId,
+                audioTrackIndex = preferredAudioTrackIndex,
+                preserveMetadata = true,
+                httpReferer = lastHttpReferer,
+                httpUserAgent = lastHttpUserAgent,
+                httpCookies = lastHttpCookies,
+                videoInfo = lastVideoInfo
+            )
+        }
+        pendingSeekWatchdogRunnable = runnable
+        mainHandler.postDelayed(runnable, 2_200L)
+    }
+
     fun seekTo(positionMs: Long) {
         if (activeExternalDevice != null) {
             externalController.seekTo(positionMs)
@@ -1736,13 +2027,20 @@ class VlcCastEngine(context: Context) {
             return
         }
         val player = mediaPlayer ?: return
-        val duration = _snapshot.value.durationMs
-        if (duration <= 0L) return
-        val clamped = positionMs.coerceIn(0L, duration)
+        val playerLength = runCatching { player.length }.getOrDefault(0L).coerceAtLeast(0L)
+        val duration = maxOf(_snapshot.value.durationMs, parsedDurationMs, playerLength)
+        val clamped = if (duration > 0L) {
+            positionMs.coerceIn(0L, duration)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
         val isCasting = activeRendererItem != null || activeNsdDevice != null
+        val nowMs = System.currentTimeMillis()
         try {
-            if (isCasting && !player.isSeekable && !lastPlaybackUrl.isNullOrBlank()) {
+            val seekableNow = runCatching { player.isSeekable }.getOrDefault(false)
+            if (isCasting && !seekableNow && !lastPlaybackUrl.isNullOrBlank()) {
                 // Fallback for sout=#chromecast streams that don't expose live seek
+                cancelSeekWatchdog()
                 playUrl(
                     url = lastPlaybackUrl!!,
                     title = lastPlaybackTitle,
@@ -1751,13 +2049,32 @@ class VlcCastEngine(context: Context) {
                     startTimeMs = clamped,
                     audioTrackId = preferredAudioTrackId,
                     audioTrackIndex = preferredAudioTrackIndex,
-                    preserveMetadata = true
+                    preserveMetadata = true,
+                    httpReferer = lastHttpReferer,
+                    httpUserAgent = lastHttpUserAgent,
+                    httpCookies = lastHttpCookies,
+                    videoInfo = lastVideoInfo
                 )
                 return
             }
-            player.time = clamped
+            if (!isSeekHoldActive(nowMs)) {
+                pendingSeekOriginMs = _snapshot.value.positionMs.coerceAtLeast(lastObservedTimeMs)
+            }
+            pendingSeekTargetMs = clamped
+            seekHoldUntilMs = nowMs + 4_500L
+
+            val setTimeResult = runCatching { player.setTime(clamped, true) }.getOrDefault(-1L)
+            if (setTimeResult < 0L && duration > 0L) {
+                runCatching {
+                    player.setPosition((clamped.toFloat() / duration.toFloat()).coerceIn(0f, 1f), true)
+                }
+            }
             lastObservedTimeMs = clamped
             _snapshot.update { it.copy(positionMs = clamped) }
+
+            if (isCasting && !lastPlaybackUrl.isNullOrBlank()) {
+                scheduleCastSeekFallbackWatchdog(clamped)
+            }
         } catch (_: Throwable) {
         }
     }
@@ -1771,7 +2088,13 @@ class VlcCastEngine(context: Context) {
             castV2Controller.seekBy(deltaMs)
             return
         }
-        seekTo(_snapshot.value.positionMs + deltaMs)
+        val nowMs = System.currentTimeMillis()
+        val basePos = if (isSeekHoldActive(nowMs)) {
+            pendingSeekTargetMs
+        } else {
+            _snapshot.value.positionMs.coerceAtLeast(lastObservedTimeMs)
+        }
+        seekTo(basePos + deltaMs)
     }
 
     fun setVolume(volumePercent: Int) {
@@ -1817,7 +2140,8 @@ class VlcCastEngine(context: Context) {
                 preserveMetadata = true,
                 httpReferer = lastHttpReferer,
                 httpUserAgent = lastHttpUserAgent,
-                httpCookies = lastHttpCookies
+                httpCookies = lastHttpCookies,
+                videoInfo = lastVideoInfo
             )
             return
         }
@@ -1904,10 +2228,18 @@ class VlcCastEngine(context: Context) {
 
             val audioList = mutableListOf<TrackOption>()
             val subList = mutableListOf<TrackOption>()
+            var parsedVideoInfo: VideoStreamInfo? = null
             val count = probe.trackCount
             for (i in 0 until count) {
                 val track = probe.getTrack(i) ?: continue
                 when (track.type) {
+                    IMedia.Track.Type.Video -> {
+                        val video = track as? IMedia.VideoTrack ?: continue
+                        if (parsedVideoInfo == null) {
+                            parsedVideoInfo = videoTrackToInfo(video)
+                        }
+                    }
+
                     IMedia.Track.Type.Audio -> {
                         val audio = track as? IMedia.AudioTrack ?: continue
                         audioList.add(
@@ -1957,6 +2289,44 @@ class VlcCastEngine(context: Context) {
                 )
             }
             refreshTracks()
+
+            // Runtime safety net: if pre-cast HTTP probing timed out or container was MKV/AVI,
+            // check the actual elementary video track and force H.264 transcoding if needed.
+            val currentUrl = lastPlaybackUrl
+            val selRenderer = _snapshot.value.selectedRenderer
+            val isCastingNow = activeRendererItem != null || activeNsdDevice != null
+            if (parsedVideoInfo != null &&
+                isCastingNow &&
+                !lastForcedH264Transcode &&
+                selRenderer?.protocol == CastProtocol.CHROMECAST &&
+                currentUrl != null &&
+                lastAutoRetryWithH264Url != currentUrl &&
+                VideoCompatibilityInspector.requiresVideoTranscode(selRenderer, currentSettings, parsedVideoInfo)
+            ) {
+                lastAutoRetryWithH264Url = currentUrl
+                lastVideoInfo = parsedVideoInfo
+                cancelMetadataProbe()
+                val resumeMs = _snapshot.value.positionMs.coerceAtLeast(lastObservedTimeMs)
+                Log.i(TAG, "LibVLC probe found incompatible video track ($parsedVideoInfo); restarting with H.264 transcode.")
+                mainHandler.post {
+                    if (isReleased || lastPlaybackUrl != currentUrl) return@post
+                    isInternalReconnect = true
+                    playUrl(
+                        url = currentUrl,
+                        title = lastPlaybackTitle,
+                        extension = lastPlaybackExtension,
+                        forceLocal = false,
+                        startTimeMs = resumeMs,
+                        audioTrackId = preferredAudioTrackId,
+                        audioTrackIndex = preferredAudioTrackIndex,
+                        preserveMetadata = true,
+                        httpReferer = lastHttpReferer,
+                        httpUserAgent = lastHttpUserAgent,
+                        httpCookies = lastHttpCookies,
+                        videoInfo = parsedVideoInfo
+                    )
+                }
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "Failed reading parsed media metadata", t)
             if (forceFinish) {
@@ -1964,6 +2334,37 @@ class VlcCastEngine(context: Context) {
                 _snapshot.update { it.copy(isMetadataLoading = false, isMetadataParsed = true) }
             }
         }
+    }
+
+    private fun videoTrackToInfo(video: IMedia.VideoTrack): VideoStreamInfo {
+        val normCodec = VideoCompatibilityInspector.normalizeCodec(
+            video.codec?.takeIf { it.isNotBlank() }
+                ?: video.originalCodec?.takeIf { it.isNotBlank() }
+                ?: video.fourcc.takeIf { it != 0 }?.let { fcc ->
+                    String(
+                        byteArrayOf(
+                            (fcc and 0xFF).toByte(),
+                            ((fcc shr 8) and 0xFF).toByte(),
+                            ((fcc shr 16) and 0xFF).toByte(),
+                            ((fcc shr 24) and 0xFF).toByte()
+                        ),
+                        Charsets.US_ASCII
+                    )
+                }
+        )
+        val isAvc10BitOrUnsupported = normCodec == "h264" && (
+            video.profile in setOf(110, 122, 244, 16, 32, 64) ||
+                video.level > 42
+            )
+        val isHevc10Bit = normCodec == "hevc" && video.profile == 2
+        return VideoStreamInfo(
+            codec = normCodec,
+            width = video.width.takeIf { it > 0 },
+            height = video.height.takeIf { it > 0 },
+            is10Bit = isAvc10BitOrUnsupported || isHevc10Bit,
+            h264HighProfileUnsupported = isAvc10BitOrUnsupported,
+            inspected = normCodec != null || video.width > 0
+        )
     }
 
     private fun cancelMetadataProbe() {
@@ -2168,7 +2569,8 @@ class VlcCastEngine(context: Context) {
                                     preserveMetadata = true,
                                     httpReferer = lastHttpReferer,
                                     httpUserAgent = lastHttpUserAgent,
-                                    httpCookies = lastHttpCookies
+                                    httpCookies = lastHttpCookies,
+                                    videoInfo = lastVideoInfo
                                 )
                             }
                             return
@@ -2296,16 +2698,17 @@ class VlcCastEngine(context: Context) {
                 bestDuration > 0L && rawPos > 0f -> (rawPos * bestDuration).toLong()
                 else -> state.positionMs
             }
+            val nowMs = System.currentTimeMillis()
+            val holdSeekPos = trySettlePendingSeek(computedPos, nowMs)
 
-            if (isPlayingNow || computedPos > lastObservedTimeMs) {
+            if (isPlayingNow || (!holdSeekPos && computedPos > lastObservedTimeMs)) {
                 hasStartedPlaying = true
             }
-            if (computedPos > 0L) {
+            if (!holdSeekPos && computedPos > 0L) {
                 lastObservedTimeMs = computedPos
             }
 
             val isCasting = activeRendererItem != null || activeNsdDevice != null
-            val nowMs = System.currentTimeMillis()
             val openingElapsed = nowMs - openingStartedAtMs
             val justPaused = nowMs - lastUserPauseAtMs < 650L
             val justResumed = nowMs - lastUserResumeAtMs < 800L
@@ -2331,10 +2734,16 @@ class VlcCastEngine(context: Context) {
 
             val seekable = player.isSeekable || bestDuration > 0L
             val isLive = bestDuration <= 0L &&
+                hasStartedPlaying &&
+                openingElapsed > 4_000L &&
                 (state.currentExtension == "M3U8" || state.currentExtension == "MPD" || state.isMetadataParsed)
 
             val newBuffering = if (nextPhase == PlaybackPhase.PLAYING) 100f else state.bufferingPercent
-            val newPos = computedPos.coerceAtLeast(0L)
+            val newPos = if (holdSeekPos && pendingSeekTargetMs >= 0L) {
+                pendingSeekTargetMs
+            } else {
+                computedPos.coerceAtLeast(0L)
+            }
             if (nextPhase != state.phase ||
                 newBuffering != state.bufferingPercent ||
                 newPos != state.positionMs ||
@@ -2355,7 +2764,11 @@ class VlcCastEngine(context: Context) {
             }
 
             val seekTarget = pendingStartSeekMs
-            if (seekTarget > 2_000L && bestDuration > 0L && (isPlayingNow || hasStartedPlaying)) {
+            if (seekTarget > 2_000L &&
+                bestDuration > 0L &&
+                (isPlayingNow || hasStartedPlaying) &&
+                (!appliedStartTimeOnPlay || openingElapsed > 4_500L)
+            ) {
                 pendingStartSeekMs = 0L
                 val playerTimeNow = try {
                     player.time
@@ -2363,7 +2776,9 @@ class VlcCastEngine(context: Context) {
                     -1L
                 }
                 if (playerTimeNow in 0L..2_000L && seekTarget < bestDuration - 2_000L) {
-                    seekTo(seekTarget)
+                    if (runCatching { player.isSeekable }.getOrDefault(false)) {
+                        seekTo(seekTarget)
+                    }
                 }
             }
 
@@ -2416,13 +2831,14 @@ class VlcCastEngine(context: Context) {
                         0L
                     }
                     val bestDuration = maxOf(len, parsedDurationMs, _snapshot.value.durationMs)
+                    val openingElapsed = System.currentTimeMillis() - openingStartedAtMs
                     _snapshot.update {
                         it.copy(
                             phase = PlaybackPhase.PLAYING,
                             bufferingPercent = 100f,
                             durationMs = bestDuration,
                             isSeekable = it.isSeekable || bestDuration > 0L,
-                            isLiveStream = bestDuration <= 0L && it.isMetadataParsed,
+                            isLiveStream = bestDuration <= 0L && it.isMetadataParsed && openingElapsed > 4_000L,
                             lastErrorMessage = null
                         )
                     }
@@ -2485,12 +2901,17 @@ class VlcCastEngine(context: Context) {
 
                 MediaPlayer.Event.TimeChanged -> {
                     val t = event.timeChanged.coerceAtLeast(0L)
+                    val nowMs = System.currentTimeMillis()
+                    val holdSeekPos = trySettlePendingSeek(t, nowMs)
+                    if (holdSeekPos) {
+                        return@post
+                    }
                     val timeAdvanced = t > lastObservedTimeMs
                     if (t > 0L) {
                         hasStartedPlaying = true
                         lastObservedTimeMs = t
                     }
-                    val notJustPaused = System.currentTimeMillis() - lastUserPauseAtMs > 650L
+                    val notJustPaused = nowMs - lastUserPauseAtMs > 650L
                     _snapshot.update { state ->
                         val nextPhase = if (t > 0L && (
                                 state.phase == PlaybackPhase.OPENING ||
@@ -2513,11 +2934,12 @@ class VlcCastEngine(context: Context) {
                 MediaPlayer.Event.LengthChanged -> {
                     val len = event.lengthChanged.coerceAtLeast(0L)
                     val bestDuration = maxOf(len, parsedDurationMs)
+                    val openingElapsed = System.currentTimeMillis() - openingStartedAtMs
                     _snapshot.update {
                         it.copy(
                             durationMs = bestDuration,
                             isSeekable = it.isSeekable || bestDuration > 0L,
-                            isLiveStream = bestDuration <= 0L && it.isMetadataParsed
+                            isLiveStream = bestDuration <= 0L && it.isMetadataParsed && hasStartedPlaying && openingElapsed > 4_000L
                         )
                     }
                 }
@@ -2564,7 +2986,9 @@ class VlcCastEngine(context: Context) {
             wakeLock?.takeIf { !it.isHeld }?.acquire(8 * 60 * 60 * 1000L)
 
             if (wifiLock == null && wifiManager != null) {
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // WIFI_MODE_FULL_LOW_LATENCY deactivates when the screen turns off;
+                // on Android 13 and below, WIFI_MODE_FULL_HIGH_PERF stays active in background.
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     WifiManager.WIFI_MODE_FULL_LOW_LATENCY
                 } else {
                     @Suppress("DEPRECATION")
@@ -2620,7 +3044,7 @@ class VlcCastEngine(context: Context) {
     }
 
     private fun shouldAutoReconnectLiveStream(): Boolean {
-        val isCasting = activeRendererItem != null || activeNsdDevice != null
+        val isCasting = activeRendererItem != null || activeNsdDevice != null || castV2ActiveForCurrentStream
         val isLive = _snapshot.value.isLiveStream ||
             lastPlaybackExtension == "m3u8" ||
             lastPlaybackExtension == "mpd"
@@ -2674,7 +3098,8 @@ class VlcCastEngine(context: Context) {
                 preserveMetadata = targetUrl == url,
                 httpReferer = if (targetUrl == url) lastHttpReferer else null,
                 httpUserAgent = if (targetUrl == url) lastHttpUserAgent else null,
-                httpCookies = if (targetUrl == url) lastHttpCookies else null
+                httpCookies = if (targetUrl == url) lastHttpCookies else null,
+                videoInfo = if (targetUrl == url) lastVideoInfo else null
             )
         }
         pendingLiveReconnectRunnable = runnable
@@ -2688,6 +3113,7 @@ class VlcCastEngine(context: Context) {
         userRequestedStop = true
         cancelLiveReconnect()
         LocalStreamProxy.pinActiveUrl(null)
+        cancelSeekWatchdog()
         cancelTvOverlayNudge()
         stopPlaybackPoll()
         cancelMetadataProbe()

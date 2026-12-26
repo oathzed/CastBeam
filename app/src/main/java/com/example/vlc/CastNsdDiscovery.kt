@@ -17,6 +17,7 @@ private const val NSD_TAG = "CastNsdDiscovery"
 private const val GOOGLE_CAST_SERVICE_TYPE = "_googlecast._tcp."
 private const val AMAZON_WHISPERPLAY_SERVICE_TYPE = "_amzn-wplay._tcp."
 private const val AIRPLAY_SERVICE_TYPE = "_airplay._tcp."
+private const val KODI_SERVICE_TYPE = "_xbmc-jsonrpc-h._tcp."
 
 data class NsdCastDevice(
     val id: String,
@@ -56,6 +57,7 @@ class CastNsdDiscovery(
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var fireTvListener: NsdManager.DiscoveryListener? = null
     private var airPlayListener: NsdManager.DiscoveryListener? = null
+    private var kodiListener: NsdManager.DiscoveryListener? = null
     private var isActive = false
     private var isReleased = false
 
@@ -220,6 +222,49 @@ class CastNsdDiscovery(
             airPlayListener = null
             Log.d(NSD_TAG, "AirPlay NSD discovery skipped", t)
         }
+
+        // Quaternary discovery for Kodi HTTP JSON-RPC receivers (_xbmc-jsonrpc-h._tcp.)
+        val kListener = object : NsdManager.DiscoveryListener {
+            override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                Log.d(NSD_TAG, "Kodi NSD start failed code=$errorCode")
+                mainHandler.post { kodiListener = null }
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {}
+            override fun onDiscoveryStarted(serviceType: String?) {
+                Log.d(NSD_TAG, "Kodi NSD started for $serviceType")
+            }
+            override fun onDiscoveryStopped(serviceType: String?) {}
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo?) {
+                if (serviceInfo == null || isReleased) return
+                val type = serviceInfo.serviceType.orEmpty()
+                if (!type.contains("_xbmc-jsonrpc-h", ignoreCase = true)) return
+                mainHandler.post {
+                    if (isReleased) return@post
+                    resolveDiscoveredService(manager, serviceInfo)
+                }
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo?) {
+                if (serviceInfo == null || isReleased) return
+                val name = serviceInfo.serviceName.orEmpty()
+                val key = deviceKey(CastProtocol.KODI, name)
+                mainHandler.post {
+                    unregisterServiceInfoCallbackFor(manager, key)
+                    if (discoveredDevices.remove(key) != null) {
+                        publishDevices()
+                    }
+                }
+            }
+        }
+        try {
+            kodiListener = kListener
+            manager.discoverServices(KODI_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, kListener)
+        } catch (t: Throwable) {
+            kodiListener = null
+            Log.d(NSD_TAG, "Kodi NSD discovery skipped", t)
+        }
     }
 
     fun stop(clearDevices: Boolean = false) {
@@ -227,9 +272,11 @@ class CastNsdDiscovery(
         val listener = discoveryListener
         val wplayListener = fireTvListener
         val apListener = airPlayListener
+        val kListener = kodiListener
         discoveryListener = null
         fireTvListener = null
         airPlayListener = null
+        kodiListener = null
         isActive = false
         pendingResolveQueue.clear()
         isResolvingLegacy = false
@@ -267,6 +314,12 @@ class CastNsdDiscovery(
                 } catch (_: Throwable) {
                 }
             }
+            if (kListener != null) {
+                try {
+                    manager.stopServiceDiscovery(kListener)
+                } catch (_: Throwable) {
+                }
+            }
         }
 
         if (clearDevices) {
@@ -292,6 +345,7 @@ class CastNsdDiscovery(
     private fun protocolForServiceType(serviceType: String?): CastProtocol {
         val normalized = serviceType.orEmpty().lowercase(java.util.Locale.US)
         return when {
+            normalized.contains("_xbmc-jsonrpc-h") -> CastProtocol.KODI
             normalized.contains("_airplay") -> CastProtocol.AIRPLAY
             normalized.contains("_amzn-wplay") -> CastProtocol.DIAL
             else -> CastProtocol.CHROMECAST
@@ -415,7 +469,9 @@ class CastNsdDiscovery(
         val protocol = protocolForServiceType(info.serviceType)
         val isFireTv = protocol == CastProtocol.DIAL
         val isAirPlay = protocol == CastProtocol.AIRPLAY
+        val isKodi = protocol == CastProtocol.KODI
         val port = info.port.takeIf { it in 1..65535 } ?: when {
+            isKodi -> 8080
             isAirPlay -> 7000
             else -> 8009
         }
@@ -425,6 +481,7 @@ class CastNsdDiscovery(
         val modelName = attrs["md"]?.toUtf8()?.takeIf { it.isNotBlank() }
             ?: attrs["model"]?.toUtf8()?.takeIf { it.isNotBlank() }
             ?: when {
+                isKodi -> "Kodi JSON-RPC"
                 isAirPlay -> "AirPlay Receiver"
                 isFireTv -> "Amazon Fire TV"
                 else -> null
@@ -434,19 +491,21 @@ class CastNsdDiscovery(
             ?: info.serviceName.orEmpty().ifBlank { ip }
         val capabilityMask = attrs["ca"]?.toUtf8()?.toIntOrNull()
 
-        val canVideo = if (isAirPlay) true else capabilityMask?.let { (it and 0x01) != 0 } ?: true
-        val canAudio = if (isAirPlay) true else capabilityMask?.let { (it and 0x04) != 0 } ?: true
+        val canVideo = if (isAirPlay || isKodi) true else capabilityMask?.let { (it and 0x01) != 0 } ?: true
+        val canAudio = if (isAirPlay || isKodi) true else capabilityMask?.let { (it and 0x04) != 0 } ?: true
 
         val serviceName = info.serviceName.orEmpty()
         val strippedName = serviceName
             .substringBefore("._googlecast")
             .substringBefore("._amzn-wplay")
             .substringBefore("._airplay")
-        val cleanFallbackName = (if (isAirPlay) strippedName else strippedName.replace('-', ' '))
+            .substringBefore("._xbmc-jsonrpc-h")
+        val cleanFallbackName = (if (isAirPlay || isKodi) strippedName else strippedName.replace('-', ' '))
             .replace(Regex("\\s+[a-fA-F0-9]{20,}$"), "")
             .trim()
             .ifBlank {
                 modelName ?: when {
+                    isKodi -> "Kodi ($ip)"
                     isAirPlay -> "AirPlay Device ($ip)"
                     isFireTv -> "Fire TV ($ip)"
                     else -> "Cast Device ($ip)"
@@ -454,6 +513,7 @@ class CastNsdDiscovery(
             }
 
         val idPrefix = when {
+            isKodi -> "nsd:kodi:"
             isAirPlay -> "nsd:airplay:"
             isFireTv -> "nsd:firetv:"
             else -> "nsd:"

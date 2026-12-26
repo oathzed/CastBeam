@@ -356,6 +356,7 @@ fun NowPlayingOverlay(
                             engine.currentExtension.takeIf { it.isNotBlank() },
                             when {
                                 selectedProtocol == CastProtocol.DLNA -> "DLNA Cast"
+                                selectedProtocol == CastProtocol.KODI -> "Kodi"
                                 selectedProtocol == CastProtocol.ROKU -> "Roku ECP"
                                 selectedProtocol == CastProtocol.AIRPLAY -> "AirPlay"
                                 selectedProtocol == CastProtocol.DIAL -> "DIAL / Fire TV"
@@ -903,6 +904,7 @@ private fun RemoteCastStage(
                 Text(
                     text = when {
                         protocol == CastProtocol.DLNA -> "DLNA / UPnP Direct Cast"
+                        protocol == CastProtocol.KODI -> "Kodi JSON-RPC Cast"
                         protocol == CastProtocol.ROKU -> "Roku ECP Media Cast"
                         protocol == CastProtocol.AIRPLAY -> "Apple AirPlay Video Cast"
                         protocol == CastProtocol.DIAL -> "DIAL Receiver Info"
