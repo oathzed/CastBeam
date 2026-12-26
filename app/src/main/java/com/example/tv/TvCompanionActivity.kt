@@ -139,7 +139,13 @@ class TvCompanionActivity : ComponentActivity() {
                                     }
                                     result.fold(
                                         onSuccess = { apkFile ->
-                                            if (GitHubUpdateChecker.canRequestPackageInstalls(applicationContext)) {
+                                            val compatibilityError = GitHubUpdateChecker.validateApkCompatibility(
+                                                applicationContext,
+                                                apkFile
+                                            )
+                                            if (compatibilityError != null) {
+                                                downloadState = UpdateDownloadState.Error(compatibilityError)
+                                            } else if (GitHubUpdateChecker.canRequestPackageInstalls(applicationContext)) {
                                                 val ok = GitHubUpdateChecker.installApk(applicationContext, apkFile)
                                                 downloadState = if (ok) {
                                                     UpdateDownloadState.InstallerOpened(apkFile, release.tagName)
@@ -170,8 +176,12 @@ class TvCompanionActivity : ComponentActivity() {
                             is UpdateDownloadState.InstallerOpened -> cur.apkFile to cur.tagName
                             else -> return@TvCompanionScreen
                         }
-                        if (!apkFile.exists()) {
-                            downloadState = UpdateDownloadState.Error("Downloaded APK is missing. Tap Download & Install again.")
+                        val compatibilityError = GitHubUpdateChecker.validateApkCompatibility(
+                            applicationContext,
+                            apkFile
+                        )
+                        if (compatibilityError != null) {
+                            downloadState = UpdateDownloadState.Error(compatibilityError)
                         } else if (!GitHubUpdateChecker.canRequestPackageInstalls(applicationContext)) {
                             downloadState = UpdateDownloadState.NeedsInstallPermission(apkFile, tagName)
                             GitHubUpdateChecker.openInstallUnknownAppsSettings(applicationContext)

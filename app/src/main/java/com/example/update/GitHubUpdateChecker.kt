@@ -2,6 +2,8 @@ package com.example.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -9,12 +11,14 @@ import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 
 data class GitHubReleaseInfo(
@@ -161,19 +165,17 @@ object GitHubUpdateChecker {
         val repo = normalizeRepo(repoInput)
             ?: return@withContext UpdateCheckResult.Error("Enter a valid GitHub repo like owner/repo.")
 
-        val url = "https://api.github.com/repos/$repo/releases/latest"
-        val request = Request.Builder()
-            .url(url)
+        val latestRequest = Request.Builder()
+            .url("https://api.github.com/repos/$repo/releases/latest")
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "CastBeam-Android/${currentVersion}")
             .build()
 
         runCatching {
-            client.newCall(request).execute().use { response ->
+            var latestJson: JSONObject? = null
+            client.newCall(latestRequest).execute().use { response ->
                 when (response.code) {
-                    404 -> {
-                        return@withContext UpdateCheckResult.NoReleases(repo)
-                    }
+                    404 -> Unit // Fall through to /releases list (handles pre-releases, unflagged, or private repos)
                     403 -> {
                         return@withContext UpdateCheckResult.Error(
                             "GitHub API rate limit reached or repo is private. Try again later."
@@ -184,54 +186,101 @@ object GitHubUpdateChecker {
                             "GitHub returned HTTP ${response.code}. Check that $repo is public."
                         )
                     }
-                }
-
-                val body = response.body?.string().orEmpty()
-                val json = JSONObject(body)
-                val tagName = json.optString("tag_name").trim()
-                val htmlUrl = json.optString("html_url").trim()
-                    .ifBlank { "https://github.com/$repo/releases" }
-                val title = json.optString("name").trim().ifBlank { tagName.ifBlank { "Latest Release" } }
-                val notes = json.optString("body").trim()
-                val publishedAt = json.optString("published_at").takeIf { it.isNotBlank() }?.take(10)
-
-                var apkUrl: String? = null
-                var apkSize: Long? = null
-                val assets = json.optJSONArray("assets")
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.optJSONObject(i) ?: continue
-                        val name = asset.optString("name").lowercase(Locale.US)
-                        val downloadUrl = asset.optString("browser_download_url").trim()
-                        if (name.endsWith(".apk") && downloadUrl.isNotBlank()) {
-                            apkUrl = downloadUrl
-                            apkSize = asset.optLong("size").takeIf { it > 0L }
-                            break
-                        }
+                    else -> {
+                        latestJson = JSONObject(response.body?.string().orEmpty())
                     }
                 }
+            }
 
-                val info = GitHubReleaseInfo(
-                    tagName = tagName.ifBlank { "latest" },
-                    versionName = cleanVersionLabel(tagName.ifBlank { title }),
-                    title = title,
-                    notes = notes,
-                    htmlUrl = htmlUrl,
-                    apkDownloadUrl = apkUrl,
-                    apkSizeBytes = apkSize,
-                    publishedAt = publishedAt
-                )
+            if (latestJson == null) {
+                val listRequest = Request.Builder()
+                    .url("https://api.github.com/repos/$repo/releases?per_page=10")
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "CastBeam-Android/${currentVersion}")
+                    .build()
 
-                val newer = compareVersions(info.tagName, currentVersion) > 0
-                if (newer) {
-                    UpdateCheckResult.UpdateAvailable(currentVersion = currentVersion, latest = info)
-                } else {
-                    UpdateCheckResult.UpToDate(currentVersion = currentVersion, latest = info)
+                client.newCall(listRequest).execute().use { listResponse ->
+                    when (listResponse.code) {
+                        404 -> {
+                            return@withContext UpdateCheckResult.Error(
+                                "GitHub repo '$repo' was not found or is private. Make it public to check updates without a token."
+                            )
+                        }
+                        403 -> {
+                            return@withContext UpdateCheckResult.Error(
+                                "GitHub API rate limit reached or repo is private. Try again later."
+                            )
+                        }
+                        !in 200..299 -> {
+                            return@withContext UpdateCheckResult.Error(
+                                "GitHub returned HTTP ${listResponse.code}. Check that $repo is public."
+                            )
+                        }
+                    }
+
+                    val arr = JSONArray(listResponse.body?.string().orEmpty())
+                    val candidates = mutableListOf<JSONObject>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        if (!obj.optBoolean("draft", false)) {
+                            candidates.add(obj)
+                        }
+                    }
+                    if (candidates.isEmpty()) {
+                        return@withContext UpdateCheckResult.NoReleases(repo)
+                    }
+                    // Prefer the newest non-draft release that includes an .apk asset
+                    latestJson = candidates.firstOrNull { parseReleaseJson(it, repo).apkDownloadUrl != null }
+                        ?: candidates.first()
                 }
+            }
+
+            val info = parseReleaseJson(latestJson!!, repo)
+            val newer = compareVersions(info.tagName, currentVersion) > 0
+            if (newer) {
+                UpdateCheckResult.UpdateAvailable(currentVersion = currentVersion, latest = info)
+            } else {
+                UpdateCheckResult.UpToDate(currentVersion = currentVersion, latest = info)
             }
         }.getOrElse { error ->
             UpdateCheckResult.Error(error.message ?: "Unable to reach GitHub.")
         }
+    }
+
+    private fun parseReleaseJson(json: JSONObject, repo: String): GitHubReleaseInfo {
+        val tagName = json.optString("tag_name").trim()
+        val htmlUrl = json.optString("html_url").trim()
+            .ifBlank { "https://github.com/$repo/releases" }
+        val title = json.optString("name").trim().ifBlank { tagName.ifBlank { "Latest Release" } }
+        val notes = json.optString("body").trim()
+        val publishedAt = json.optString("published_at").takeIf { it.isNotBlank() }?.take(10)
+
+        var apkUrl: String? = null
+        var apkSize: Long? = null
+        val assets = json.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name").lowercase(Locale.US)
+                val downloadUrl = asset.optString("browser_download_url").trim()
+                if (name.endsWith(".apk") && downloadUrl.isNotBlank()) {
+                    apkUrl = downloadUrl
+                    apkSize = asset.optLong("size").takeIf { it > 0L }
+                    break
+                }
+            }
+        }
+
+        return GitHubReleaseInfo(
+            tagName = tagName.ifBlank { "latest" },
+            versionName = cleanVersionLabel(tagName.ifBlank { title }),
+            title = title,
+            notes = notes,
+            htmlUrl = htmlUrl,
+            apkDownloadUrl = apkUrl,
+            apkSizeBytes = apkSize,
+            publishedAt = publishedAt
+        )
     }
 
     suspend fun downloadApk(
@@ -350,6 +399,77 @@ object GitHubUpdateChecker {
             context.startActivity(intent)
             true
         }.getOrDefault(false)
+    }
+
+    /**
+     * Checks whether a downloaded APK can be installed over the currently installed app.
+     * Returns a user-facing error message if incompatible, or null if compatible/unknown.
+     */
+    @Suppress("DEPRECATION")
+    fun validateApkCompatibility(context: Context, apkFile: File): String? {
+        if (!apkFile.exists()) return "Downloaded APK is missing. Tap Download & Install again."
+        return runCatching {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                PackageManager.GET_SIGNATURES
+            }
+            val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+                ?: return@runCatching null
+            val installedInfo = pm.getPackageInfo(context.packageName, flags)
+
+            val archivePkg = archiveInfo.packageName
+            if (!archivePkg.isNullOrBlank() && archivePkg != context.packageName) {
+                return@runCatching "Downloaded APK package ($archivePkg) does not match CastBeam."
+            }
+
+            val archiveVersionCode = getVersionCodeCompat(archiveInfo)
+            val installedVersionCode = getVersionCodeCompat(installedInfo)
+            if (archiveVersionCode in 1 until installedVersionCode) {
+                return@runCatching "This update (build $archiveVersionCode) is older than your installed app (build $installedVersionCode). Android blocks downgrades."
+            }
+
+            val archiveCerts = extractCertSha256Set(archiveInfo)
+            val installedCerts = extractCertSha256Set(installedInfo)
+            if (archiveCerts.isNotEmpty() && installedCerts.isNotEmpty() &&
+                archiveCerts.intersect(installedCerts).isEmpty()
+            ) {
+                return@runCatching "Update signing key doesn't match the installed CastBeam app (common with older GitHub builds or Play Store installs). Uninstall CastBeam once, then install this update."
+            }
+            null
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getVersionCodeCompat(info: PackageInfo): Long {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            info.versionCode.toLong()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractCertSha256Set(info: PackageInfo): Set<String> {
+        val rawSignatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+        } else {
+            info.signatures
+        } ?: return emptySet()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return rawSignatures.mapNotNull { sig ->
+            runCatching {
+                md.reset()
+                md.digest(sig.toByteArray()).joinToString(":") { "%02X".format(it) }
+            }.getOrNull()
+        }.toSet()
     }
 
     fun installApk(context: Context, apkFile: File): Boolean {

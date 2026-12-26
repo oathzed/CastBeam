@@ -1586,6 +1586,11 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             }
             result.fold(
                 onSuccess = { apkFile ->
+                    val compatibilityError = GitHubUpdateChecker.validateApkCompatibility(appContext, apkFile)
+                    if (compatibilityError != null) {
+                        _updateDownloadState.value = UpdateDownloadState.Error(compatibilityError)
+                        return@fold
+                    }
                     if (GitHubUpdateChecker.canRequestPackageInstalls(appContext)) {
                         val launched = GitHubUpdateChecker.installApk(appContext, apkFile)
                         _updateDownloadState.value = if (launched) {
@@ -1618,8 +1623,9 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             else -> return
         }
         val appContext = getApplication<Application>()
-        if (!apkFile.exists()) {
-            _updateDownloadState.value = UpdateDownloadState.Error("Downloaded APK is missing. Tap Download & Install again.")
+        val compatibilityError = GitHubUpdateChecker.validateApkCompatibility(appContext, apkFile)
+        if (compatibilityError != null) {
+            _updateDownloadState.value = UpdateDownloadState.Error(compatibilityError)
             return
         }
         if (!GitHubUpdateChecker.canRequestPackageInstalls(appContext)) {
