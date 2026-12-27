@@ -151,6 +151,7 @@ enum class DiscoverySource {
 
 enum class CastProtocol(val badgeLabel: String) {
     CHROMECAST("CAST"),
+    CASTBEAM_TV("TV"),
     DLNA("DLNA"),
     KODI("KODI"),
     ROKU("ROKU"),

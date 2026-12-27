@@ -837,7 +837,8 @@ class VlcCastEngine(context: Context) {
     }
 
     private fun protocolPriority(protocol: CastProtocol): Int = when (protocol) {
-        CastProtocol.CHROMECAST -> 6
+        CastProtocol.CHROMECAST -> 7
+        CastProtocol.CASTBEAM_TV -> 6
         CastProtocol.KODI -> 5
         CastProtocol.DLNA -> 4
         CastProtocol.AIRPLAY -> 3
@@ -895,6 +896,7 @@ class VlcCastEngine(context: Context) {
         val nsdFireTvList = mutableListOf<NsdCastDevice>()
         val nsdAirPlayList = mutableListOf<NsdCastDevice>()
         val nsdKodiList = mutableListOf<NsdCastDevice>()
+        val nsdCastBeamTvList = mutableListOf<NsdCastDevice>()
         for (nsd in unmatchedNsd) {
             when (nsd.protocol) {
                 CastProtocol.CHROMECAST -> {
@@ -916,6 +918,7 @@ class VlcCastEngine(context: Context) {
                 }
                 CastProtocol.AIRPLAY -> nsdAirPlayList.add(nsd)
                 CastProtocol.KODI -> nsdKodiList.add(nsd)
+                CastProtocol.CASTBEAM_TV -> nsdCastBeamTvList.add(nsd)
                 else -> nsdFireTvList.add(nsd)
             }
         }
@@ -1050,6 +1053,32 @@ class VlcCastEngine(context: Context) {
             }
         }
 
+        // Add discovered CastBeam TV Companion built-in players (kept alongside Kodi/Chromecast on the same TV).
+        for (tv in nsdCastBeamTvList) {
+            val dupTv = combined.any {
+                it.protocol == CastProtocol.CASTBEAM_TV &&
+                    !it.ipAddress.isNullOrBlank() &&
+                    it.ipAddress == tv.ipAddress
+            }
+            if (dupTv) continue
+            combined.add(
+                DiscoveredRenderer(
+                    id = tv.id,
+                    name = tv.serviceName,
+                    displayName = tv.displayName,
+                    type = "castbeam_tv",
+                    canVideo = true,
+                    canAudio = true,
+                    source = DiscoverySource.NSD,
+                    protocol = CastProtocol.CASTBEAM_TV,
+                    ipAddress = tv.ipAddress,
+                    port = tv.port,
+                    modelName = tv.modelName ?: "Built-in TV Player",
+                    manufacturer = "CastBeam"
+                )
+            )
+        }
+
         for (fireTv in nsdFireTvList) {
             val alreadyPresent = combined.any {
                 !it.ipAddress.isNullOrBlank() && it.ipAddress == fireTv.ipAddress
@@ -1085,6 +1114,11 @@ class VlcCastEngine(context: Context) {
             val currentSel = state.selectedRenderer
             val updatedSelection = currentSel?.let { sel ->
                 sortedCombined.firstOrNull { it.id == sel.id }
+                    ?: sortedCombined.firstOrNull { cand ->
+                        cand.protocol == sel.protocol &&
+                            !sel.ipAddress.isNullOrBlank() &&
+                            cand.ipAddress == sel.ipAddress
+                    }
                     ?: sortedCombined.firstOrNull { cand ->
                         !sel.ipAddress.isNullOrBlank() && cand.ipAddress == sel.ipAddress
                     }

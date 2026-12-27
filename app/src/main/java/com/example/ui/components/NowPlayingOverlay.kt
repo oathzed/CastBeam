@@ -355,6 +355,7 @@ fun NowPlayingOverlay(
                         text = listOfNotNull(
                             engine.currentExtension.takeIf { it.isNotBlank() },
                             when {
+                                selectedProtocol == CastProtocol.CASTBEAM_TV -> "CastBeam TV"
                                 selectedProtocol == CastProtocol.DLNA -> "DLNA Cast"
                                 selectedProtocol == CastProtocol.KODI -> "Kodi"
                                 selectedProtocol == CastProtocol.ROKU -> "Roku ECP"
@@ -903,6 +904,7 @@ private fun RemoteCastStage(
             ) {
                 Text(
                     text = when {
+                        protocol == CastProtocol.CASTBEAM_TV -> "CastBeam TV Built-in Player"
                         protocol == CastProtocol.DLNA -> "DLNA / UPnP Direct Cast"
                         protocol == CastProtocol.KODI -> "Kodi JSON-RPC Cast"
                         protocol == CastProtocol.ROKU -> "Roku ECP Media Cast"

@@ -301,8 +301,10 @@
     <!-- Android TV Companion -->
     <string name="tv_launcher_label">CastBeam TV</string>
     <string name="tv_companion_title">CastBeam TV Companion</string>
-    <string name="tv_companion_subtitle">Automatically wakes Kodi on this TV when you cast from your phone</string>
+    <string name="tv_companion_subtitle">Play casts right in CastBeam TV or automatically wake Kodi from your phone</string>
     <string name="tv_status_listener">Companion Server</string>
+    <string name="tv_status_player">Built-in Player</string>
+    <string name="tv_status_player_ready">Ready to cast</string>
     <string name="tv_status_stopped">Stopped</string>
     <string name="tv_status_kodi">Kodi App</string>
     <string name="tv_status_installed">Installed</string>
@@ -316,10 +318,26 @@
     <string name="tv_action_allow_overlay">Allow Background Launch</string>
     <string name="tv_action_overlay_settings">Background Settings</string>
     <string name="tv_action_test_kodi">Test Launch Kodi</string>
-    <string name="tv_companion_hint">Keep Kodi HTTP remote control enabled (Settings → Services → Control, port 8080). Enable Display over other apps so CastBeam can launch Kodi from the background.</string>
+    <string name="tv_action_return_player">Open Player</string>
+    <string name="tv_companion_hint">On your phone, select CastBeam TV to play directly here with zero setup—or select Kodi to auto-wake and cast to Kodi (port 8080). Enable Display over other apps so casts can open from the background.</string>
     <string name="tv_notif_channel_name">TV Companion</string>
-    <string name="tv_notif_channel_desc">Listens on your home Wi-Fi so your phone can automatically open Kodi</string>
-    <string name="tv_notif_running">Ready to wake Kodi when you cast</string>
+    <string name="tv_notif_channel_desc">Listens on your home Wi-Fi for CastBeam TV playback or Kodi wake commands</string>
+    <string name="tv_notif_running">Ready for CastBeam TV casts or Kodi wake</string>
+    <string name="tv_player_badge">CastBeam TV</string>
+    <string name="tv_player_default_title">Cast Stream</string>
+    <string name="tv_player_live_badge">LIVE</string>
+    <string name="tv_player_loading">Opening stream…</string>
+    <string name="tv_player_buffering_pct">Buffering %1$d%%…</string>
+    <string name="tv_player_play">Play</string>
+    <string name="tv_player_pause">Pause</string>
+    <string name="tv_player_stop">Stop</string>
+    <string name="tv_player_rewind">Rewind 10 seconds</string>
+    <string name="tv_player_forward">Forward 30 seconds</string>
+    <string name="tv_player_audio">Audio</string>
+    <string name="tv_player_subtitles">Subtitles</string>
+    <string name="tv_player_retry">Retry</string>
+    <string name="tv_player_close">Close</string>
+    <string name="tv_player_error_generic">Unable to play this stream on CastBeam TV.</string>
 
     <!-- GitHub Releases Updates -->
     <string name="updates_title">App Updates (GitHub)</string>

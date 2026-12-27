@@ -888,6 +888,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             val isLanTv = targetRenderer != null && (
                 targetRenderer.protocol == CastProtocol.DLNA ||
                     targetRenderer.protocol == CastProtocol.KODI ||
+                    targetRenderer.protocol == CastProtocol.CASTBEAM_TV ||
                     targetRenderer.protocol == CastProtocol.ROKU ||
                     targetRenderer.protocol == CastProtocol.AIRPLAY
                 )
@@ -1085,6 +1086,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             val isLanTv = targetRenderer != null && (
                 targetRenderer.protocol == CastProtocol.DLNA ||
                     targetRenderer.protocol == CastProtocol.KODI ||
+                    targetRenderer.protocol == CastProtocol.CASTBEAM_TV ||
                     targetRenderer.protocol == CastProtocol.ROKU ||
                     targetRenderer.protocol == CastProtocol.AIRPLAY
                 )

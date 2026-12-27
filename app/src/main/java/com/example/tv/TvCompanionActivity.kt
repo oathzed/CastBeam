@@ -12,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -73,6 +75,7 @@ class TvCompanionActivity : ComponentActivity() {
                 val preferences = remember { CastPreferences(applicationContext) }
                 val scope = rememberCoroutineScope()
                 val status by TvCompanionServer.status.collectAsStateWithLifecycle()
+                val playerState by TvPlayerManager.state.collectAsStateWithLifecycle()
                 val githubRepo by preferences.githubUpdateRepo.collectAsStateWithLifecycle(
                     initialValue = GitHubUpdateChecker.DEFAULT_REPO
                 )
@@ -81,6 +84,7 @@ class TvCompanionActivity : ComponentActivity() {
 
                 TvCompanionScreen(
                     status = status,
+                    playerState = playerState,
                     githubRepo = githubRepo,
                     updateResult = updateResult,
                     downloadState = downloadState,
@@ -218,6 +222,12 @@ class TvCompanionActivity : ComponentActivity() {
                     },
                     onTestLaunchKodi = {
                         TvCompanionServer.launchKodi(this)
+                    },
+                    onOpenPlayer = {
+                        val intent = Intent(this, TvPlayerActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                        runCatching { startActivity(intent) }
                     }
                 )
             }
@@ -230,9 +240,11 @@ class TvCompanionActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TvCompanionScreen(
     status: TvCompanionStatus,
+    playerState: TvPlayerState,
     githubRepo: String,
     updateResult: UpdateCheckResult,
     downloadState: UpdateDownloadState,
@@ -243,7 +255,8 @@ private fun TvCompanionScreen(
     onRefreshInstallPermission: () -> Unit,
     onToggleService: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
-    onTestLaunchKodi: () -> Unit
+    onTestLaunchKodi: () -> Unit,
+    onOpenPlayer: () -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -311,6 +324,15 @@ private fun TvCompanionScreen(
                         ok = status.isRunning
                     )
                     TvStatusRow(
+                        label = stringResource(R.string.tv_status_player),
+                        value = if (playerState.isActive && playerState.title.isNotBlank()) {
+                            playerState.title
+                        } else {
+                            stringResource(R.string.tv_status_player_ready)
+                        },
+                        ok = status.isRunning
+                    )
+                    TvStatusRow(
                         label = stringResource(R.string.tv_status_kodi),
                         value = if (status.kodiInstalled) {
                             stringResource(R.string.tv_status_installed)
@@ -336,9 +358,10 @@ private fun TvCompanionScreen(
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Button(
                     onClick = onToggleService,
@@ -349,6 +372,21 @@ private fun TvCompanionScreen(
                             if (status.isRunning) R.string.tv_action_stop else R.string.tv_action_start
                         )
                     )
+                }
+
+                if (playerState.isActive) {
+                    Button(
+                        onClick = onOpenPlayer,
+                        modifier = Modifier.testTag("tv_open_player_button")
+                    ) {
+                        Icon(
+                            painter = painterResource(AppIcons.PlayArrow),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.tv_action_return_player))
+                    }
                 }
 
                 if (!status.overlayGranted) {

@@ -99,6 +99,13 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".tv.TvPlayerActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.MyApplication" />
+
         <service
             android:name=".vlc.CastPlaybackService"
             android:exported="false"

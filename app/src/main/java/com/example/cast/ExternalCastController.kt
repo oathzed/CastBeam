@@ -140,6 +140,20 @@ class ExternalCastController(
                         )
                     }
                 }
+                CastProtocol.CASTBEAM_TV -> {
+                    val ip = renderer.ipAddress
+                    if (ip.isNullOrBlank()) {
+                        SoapResult.Error("Missing IP address for ${renderer.displayName}.")
+                    } else {
+                        TvCompanionClient.playVideo(
+                            ipAddress = ip,
+                            port = renderer.port,
+                            streamUrl = streamUrl,
+                            title = title,
+                            startTimeMs = startTimeMs
+                        )
+                    }
+                }
                 CastProtocol.KODI -> {
                     val ip = renderer.ipAddress
                     if (ip.isNullOrBlank()) {
@@ -223,10 +237,13 @@ class ExternalCastController(
                         phase = PlaybackPhase.PLAYING,
                         isSeekable = renderer.protocol == CastProtocol.ROKU ||
                             renderer.protocol == CastProtocol.AIRPLAY ||
-                            renderer.protocol == CastProtocol.KODI,
+                            renderer.protocol == CastProtocol.KODI ||
+                            renderer.protocol == CastProtocol.CASTBEAM_TV,
                         errorMessage = null
                     )
                     when {
+                        renderer.protocol == CastProtocol.CASTBEAM_TV && !renderer.ipAddress.isNullOrBlank() ->
+                            startCastBeamTvPolling(gen, renderer)
                         renderer.protocol == CastProtocol.DLNA && !renderer.avTransportUrl.isNullOrBlank() ->
                             startPolling(gen, renderer.avTransportUrl)
                         renderer.protocol == CastProtocol.AIRPLAY && !renderer.ipAddress.isNullOrBlank() ->
@@ -279,6 +296,16 @@ class ExternalCastController(
                         postUpdate(errorMessage = res.message)
                     }
                 }
+                CastProtocol.CASTBEAM_TV -> {
+                    val ip = renderer.ipAddress ?: return@execute
+                    val res = TvCompanionClient.togglePlayPause(ip, renderer.port)
+                    if (res is SoapResult.Success && sessionGeneration.get() == gen) {
+                        currentPhase = if (res.value) PlaybackPhase.PLAYING else PlaybackPhase.PAUSED
+                        postUpdate(phase = currentPhase)
+                    } else if (res is SoapResult.Error && sessionGeneration.get() == gen) {
+                        postUpdate(errorMessage = res.message)
+                    }
+                }
                 CastProtocol.KODI -> {
                     val ip = renderer.ipAddress ?: return@execute
                     val res = KodiJsonRpcController.togglePlayPause(
@@ -312,6 +339,9 @@ class ExternalCastController(
         if (renderer != null) {
             executor.execute {
                 when (renderer.protocol) {
+                    CastProtocol.CASTBEAM_TV -> renderer.ipAddress?.let {
+                        TvCompanionClient.stop(it, renderer.port)
+                    }
                     CastProtocol.DLNA -> renderer.avTransportUrl?.let { DlnaSoapController.stop(it) }
                     CastProtocol.ROKU -> renderer.ipAddress?.let { RokuEcpController.stop(it, renderer.port) }
                     CastProtocol.AIRPLAY -> renderer.ipAddress?.let { AirPlayController.stop(it, renderer.port) }
@@ -348,7 +378,8 @@ class ExternalCastController(
         val nowMs = System.currentTimeMillis()
         if (renderer.protocol == CastProtocol.DLNA ||
             renderer.protocol == CastProtocol.AIRPLAY ||
-            renderer.protocol == CastProtocol.KODI
+            renderer.protocol == CastProtocol.KODI ||
+            renderer.protocol == CastProtocol.CASTBEAM_TV
         ) {
             if (pendingSeekTargetMs < 0L || nowMs >= pendingSeekHoldUntilMs) {
                 pendingSeekOriginMs = lastKnownPositionMs
@@ -359,6 +390,17 @@ class ExternalCastController(
             postUpdate(positionMs = clamped)
         }
         when (renderer.protocol) {
+            CastProtocol.CASTBEAM_TV -> {
+                val ip = renderer.ipAddress ?: return
+                executor.execute {
+                    if (sessionGeneration.get() != gen) return@execute
+                    val res = TvCompanionClient.seekTo(ip, renderer.port, clamped)
+                    if (res is SoapResult.Success && sessionGeneration.get() == gen) {
+                        lastKnownPositionMs = clamped
+                        postUpdate(positionMs = clamped)
+                    }
+                }
+            }
             CastProtocol.DLNA -> {
                 val url = renderer.avTransportUrl ?: return
                 executor.execute {
@@ -411,7 +453,7 @@ class ExternalCastController(
             lastKnownPositionMs
         }
         when (renderer.protocol) {
-            CastProtocol.DLNA, CastProtocol.AIRPLAY, CastProtocol.KODI -> seekTo(basePos + deltaMs)
+            CastProtocol.DLNA, CastProtocol.AIRPLAY, CastProtocol.KODI, CastProtocol.CASTBEAM_TV -> seekTo(basePos + deltaMs)
             CastProtocol.ROKU -> {
                 val ip = renderer.ipAddress ?: return
                 executor.execute {
@@ -449,6 +491,11 @@ class ExternalCastController(
             CastProtocol.AIRPLAY -> {
                 val ip = renderer.ipAddress ?: return
                 executor.execute { AirPlayController.setVolume(ip, renderer.port, clamped) }
+                postUpdate(volume = clamped)
+            }
+            CastProtocol.CASTBEAM_TV -> {
+                val ip = renderer.ipAddress ?: return
+                executor.execute { TvCompanionClient.setVolume(ip, renderer.port, clamped) }
                 postUpdate(volume = clamped)
             }
             CastProtocol.KODI -> {
@@ -641,6 +688,73 @@ class ExternalCastController(
                                 activeRenderer = null
                                 stopPolling()
                                 postUpdate(phase = PlaybackPhase.STOPPED)
+                                mainHandler.post { onSessionEnded() }
+                                return@execute
+                            }
+                        }
+                        is SoapResult.Error -> Unit
+                    }
+
+                    val delayMs = if (isAppInForeground()) 1_500L else 4_000L
+                    if (isPolling && sessionGeneration.get() == gen) {
+                        mainHandler.postDelayed(this, delayMs)
+                    }
+                }
+            }
+        }
+        mainHandler.postDelayed(runnable, 1_500L)
+    }
+
+    private fun startCastBeamTvPolling(gen: Int, renderer: DiscoveredRenderer) {
+        val ip = renderer.ipAddress ?: return
+        stopPolling()
+        isPolling = true
+        var sawActivePlayback = false
+        var pollCount = 0
+        val runnable = object : Runnable {
+            override fun run() {
+                if (!isPolling || sessionGeneration.get() != gen) return
+                executor.execute {
+                    if (!isPolling || sessionGeneration.get() != gen) return@execute
+                    pollCount++
+                    when (val statusRes = TvCompanionClient.getPlaybackStatus(ip, renderer.port)) {
+                        is SoapResult.Success -> {
+                            val status = statusRes.value
+                            if (status.phase == PlaybackPhase.ERROR) {
+                                currentPhase = PlaybackPhase.ERROR
+                                activeRenderer = null
+                                stopPolling()
+                                postUpdate(
+                                    phase = PlaybackPhase.ERROR,
+                                    errorMessage = status.errorMessage ?: "CastBeam TV could not play this stream."
+                                )
+                                mainHandler.post { onSessionEnded() }
+                                return@execute
+                            }
+                            if (status.isActive || status.phase == PlaybackPhase.PLAYING || status.phase == PlaybackPhase.PAUSED || status.phase == PlaybackPhase.BUFFERING || status.phase == PlaybackPhase.OPENING) {
+                                sawActivePlayback = true
+                                if (status.durationMs > 0L) {
+                                    lastKnownDurationMs = status.durationMs
+                                    isLiveSession = false
+                                }
+                                if (status.positionMs >= 0L) {
+                                    applyPolledPosition(status.positionMs)
+                                }
+                                currentPhase = status.phase
+                                postUpdate(
+                                    phase = status.phase,
+                                    positionMs = lastKnownPositionMs,
+                                    durationMs = lastKnownDurationMs,
+                                    isSeekable = status.isSeekable || lastKnownDurationMs > 0L,
+                                    isLive = status.isLive,
+                                    volume = status.volume,
+                                    errorMessage = null
+                                )
+                            } else if (sawActivePlayback || pollCount > 10 || status.phase == PlaybackPhase.ENDED || status.phase == PlaybackPhase.STOPPED) {
+                                currentPhase = if (status.phase == PlaybackPhase.ENDED) PlaybackPhase.ENDED else PlaybackPhase.STOPPED
+                                activeRenderer = null
+                                stopPolling()
+                                postUpdate(phase = currentPhase)
                                 mainHandler.post { onSessionEnded() }
                                 return@execute
                             }

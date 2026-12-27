@@ -418,7 +418,8 @@ class SsdpDeviceDiscovery(
     }
 
     private fun protocolPriority(protocol: CastProtocol): Int = when (protocol) {
-        CastProtocol.CHROMECAST -> 6
+        CastProtocol.CHROMECAST -> 7
+        CastProtocol.CASTBEAM_TV -> 6
         CastProtocol.KODI -> 5
         CastProtocol.DLNA -> 4
         CastProtocol.ROKU -> 3

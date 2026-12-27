@@ -806,6 +806,7 @@ fun RendererDeviceCard(
                     ).distinct().joinToString(" · ").ifBlank {
                         when (renderer.protocol) {
                             CastProtocol.CHROMECAST -> "Google Cast"
+                            CastProtocol.CASTBEAM_TV -> "CastBeam TV Player"
                             CastProtocol.DLNA -> "DLNA / UPnP"
                             CastProtocol.KODI -> "Kodi JSON-RPC"
                             CastProtocol.ROKU -> "Roku ECP"
@@ -879,6 +880,7 @@ fun RendererDeviceCard(
 private fun ProtocolBadge(protocol: CastProtocol) {
     val bg = when (protocol) {
         CastProtocol.CHROMECAST -> MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+        CastProtocol.CASTBEAM_TV -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
         CastProtocol.DLNA -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.22f)
         CastProtocol.KODI -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.9f)
         CastProtocol.ROKU -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.22f)
@@ -887,6 +889,7 @@ private fun ProtocolBadge(protocol: CastProtocol) {
     }
     val fg = when (protocol) {
         CastProtocol.CHROMECAST -> MaterialTheme.colorScheme.primary
+        CastProtocol.CASTBEAM_TV -> MaterialTheme.colorScheme.onPrimaryContainer
         CastProtocol.DLNA -> MaterialTheme.colorScheme.secondary
         CastProtocol.KODI -> MaterialTheme.colorScheme.onSecondaryContainer
         CastProtocol.ROKU -> MaterialTheme.colorScheme.tertiary
