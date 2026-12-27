@@ -1378,28 +1378,99 @@ private fun createConfiguredWebView(
                 isUserGesture: Boolean,
                 resultMsg: android.os.Message?
             ): Boolean {
-                val hit = view?.hitTestResult
-                val extra = hit?.extra
-                if (!isAdBlockEnabled()) {
-                    if (isUserGesture && !extra.isNullOrBlank() &&
-                        (extra.startsWith("http://", true) || extra.startsWith("https://", true))
-                    ) {
-                        view.loadUrl(extra)
+                if (view == null) return false
+                if (!isUserGesture) {
+                    if (isAdBlockEnabled()) {
+                        mainHandler.post { onAdBlocked() }
                     }
                     return false
                 }
 
-                val isAnchorHit = hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-                    hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
-                val isVideoTarget = !extra.isNullOrBlank() &&
-                    VideoStreamExtractor.inspect(extra)?.let { !it.isJunk } == true
-                if (isUserGesture && !extra.isNullOrBlank() &&
-                    (extra.startsWith("http://", true) || extra.startsWith("https://", true)) &&
-                    (isVideoTarget || (isAnchorHit && !AdBlockEngine.isPopupOrAdUrl(extra, getPageUrl())))
+                // Never load hitTestResult.extra directly for SRC_IMAGE_ANCHOR_TYPE or IMAGE_TYPE:
+                // on Android WebView, hit.extra returns the <img> src URL instead of the <a href> link.
+                // Using a short-lived transport WebView resolves the real navigation URL for both
+                // <a target="_blank"><img></a> and window.open(...) clicks, just like Chrome.
+                val transport = resultMsg?.obj as? WebView.WebViewTransport
+                if (transport != null) {
+                    val pageUrlAtClick = getPageUrl()
+                    val tempWebView = WebView(view.context)
+                    var handled = false
+
+                    fun cleanupTemp() {
+                        mainHandler.post {
+                            runCatching {
+                                tempWebView.stopLoading()
+                                tempWebView.destroy()
+                            }
+                        }
+                    }
+
+                    fun handleTargetUrl(targetUrl: String?) {
+                        if (handled) return
+                        handled = true
+                        val cleaned = targetUrl?.trim().orEmpty()
+                        if (cleaned.startsWith("http://", ignoreCase = true) ||
+                            cleaned.startsWith("https://", ignoreCase = true)
+                        ) {
+                            val isVideoTarget = VideoStreamExtractor.inspect(cleaned)
+                                ?.let { !it.isJunk } == true
+                            val blockedByAdBlock = isAdBlockEnabled() && !isVideoTarget &&
+                                AdBlockEngine.isPopupOrAdUrl(cleaned, pageUrlAtClick)
+                            if (blockedByAdBlock) {
+                                mainHandler.post { onAdBlocked() }
+                            } else {
+                                mainHandler.post { view.loadUrl(cleaned) }
+                            }
+                        }
+                        cleanupTemp()
+                    }
+
+                    tempWebView.settings.javaScriptEnabled = false
+                    tempWebView.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            handleTargetUrl(request?.url?.toString())
+                            return true
+                        }
+
+                        override fun onPageStarted(
+                            v: WebView?,
+                            url: String?,
+                            favicon: Bitmap?
+                        ) {
+                            if (!url.isNullOrBlank() && url != "about:blank") {
+                                handleTargetUrl(url)
+                            }
+                        }
+                    }
+                    // Safety net so an empty/aborted window.open() never leaks a WebView.
+                    mainHandler.postDelayed({
+                        if (!handled) {
+                            handled = true
+                            cleanupTemp()
+                        }
+                    }, 4_000L)
+
+                    transport.webView = tempWebView
+                    resultMsg.sendToTarget()
+                    return true
+                }
+
+                val hit = view.hitTestResult
+                val extra = hit?.extra
+                // Fallback only for plain text anchor hits (never image hits).
+                if (hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE &&
+                    !extra.isNullOrBlank() &&
+                    (extra.startsWith("http://", true) || extra.startsWith("https://", true))
                 ) {
-                    view.loadUrl(extra)
-                } else {
-                    mainHandler.post { onAdBlocked() }
+                    val isVideoTarget = VideoStreamExtractor.inspect(extra)?.let { !it.isJunk } == true
+                    if (!isAdBlockEnabled() || isVideoTarget || !AdBlockEngine.isPopupOrAdUrl(extra, getPageUrl())) {
+                        view.loadUrl(extra)
+                    } else {
+                        mainHandler.post { onAdBlocked() }
+                    }
                 }
                 return false
             }

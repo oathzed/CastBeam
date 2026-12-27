@@ -435,7 +435,9 @@ object GitHubUpdateChecker {
             if (archiveCerts.isNotEmpty() && installedCerts.isNotEmpty() &&
                 archiveCerts.intersect(installedCerts).isEmpty()
             ) {
-                return@runCatching "Update signing key doesn't match the installed CastBeam app (common with older GitHub builds or Play Store installs). Uninstall CastBeam once, then install this update."
+                val installedShort = installedCerts.first().replace(":", "").take(8)
+                val updateShort = archiveCerts.first().replace(":", "").take(8)
+                return@runCatching "Signing key mismatch (installed: $installedShort, update: $updateShort). Uninstall CastBeam once, then install this build from GitHub—after that, updates signed with the same key will install right over top."
             }
             null
         }.getOrNull()

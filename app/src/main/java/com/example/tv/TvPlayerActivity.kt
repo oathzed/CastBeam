@@ -165,10 +165,6 @@ class TvPlayerActivity : ComponentActivity() {
                         bumpOsd()
                         TvPlayerManager.selectSubtitleTrack(id)
                     },
-                    onToggleDecoder = {
-                        bumpOsd()
-                        TvPlayerManager.toggleDecoderMode()
-                    },
                     onRetry = {
                         bumpOsd()
                         TvPlayerManager.retry()
@@ -325,7 +321,6 @@ private fun TvPlayerScreen(
     onSeekBy: (Long) -> Unit,
     onSelectAudio: (Int) -> Unit,
     onSelectSubtitle: (Int) -> Unit,
-    onToggleDecoder: () -> Unit,
     onRetry: () -> Unit,
     onStopAndClose: () -> Unit
 ) {
@@ -445,21 +440,6 @@ private fun TvPlayerScreen(
                             modifier = Modifier.testTag("tv_player_retry_button")
                         ) {
                             Text(stringResource(R.string.tv_player_retry))
-                        }
-                        TvFocusButton(
-                            onClick = onToggleDecoder,
-                            isPrimary = false,
-                            modifier = Modifier.testTag("tv_player_error_decoder_button")
-                        ) {
-                            Text(
-                                stringResource(
-                                    if (state.decoderMode == TvDecoderMode.HDR_DIRECT) {
-                                        R.string.tv_player_decoder_ffmpeg
-                                    } else {
-                                        R.string.tv_player_decoder_hdr
-                                    }
-                                )
-                            )
                         }
                         TvFocusButton(
                             onClick = onStopAndClose,
@@ -654,29 +634,6 @@ private fun TvPlayerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            TvFocusButton(
-                                onClick = onToggleDecoder,
-                                isPrimary = false,
-                                onFocused = onInteraction,
-                                modifier = Modifier.testTag("tv_player_decoder_button")
-                            ) {
-                                Icon(
-                                    painter = painterResource(AppIcons.Memory),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    stringResource(
-                                        if (state.decoderMode == TvDecoderMode.HDR_DIRECT) {
-                                            R.string.tv_player_decoder_hdr
-                                        } else {
-                                            R.string.tv_player_decoder_ffmpeg
-                                        }
-                                    )
-                                )
-                            }
-
                             if (state.audioTracks.isNotEmpty()) {
                                 TvFocusButton(
                                     onClick = {

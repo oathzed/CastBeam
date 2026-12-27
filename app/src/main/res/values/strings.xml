@@ -335,8 +335,6 @@
     <string name="tv_player_forward">Forward 30 seconds</string>
     <string name="tv_player_audio">Audio</string>
     <string name="tv_player_subtitles">Subtitles</string>
-    <string name="tv_player_decoder_hdr">HDR Direct</string>
-    <string name="tv_player_decoder_ffmpeg">FFmpeg</string>
     <string name="tv_player_retry">Retry</string>
     <string name="tv_player_close">Close</string>
     <string name="tv_player_error_generic">Unable to play this stream on CastBeam TV.</string>

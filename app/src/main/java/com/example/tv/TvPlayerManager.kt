@@ -18,8 +18,6 @@ import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
 
 private const val TV_PLAYER_TAG = "TvPlayerManager"
-private const val TV_PREFS_NAME = "castbeam_tv_player"
-private const val KEY_DECODER_MODE = "decoder_mode"
 
 /**
  * Video decoding pipeline for the built-in TV player.
@@ -83,9 +81,6 @@ object TvPlayerManager {
 
     @Volatile
     private var appContextRef: Context? = null
-
-    @Volatile
-    private var decoderModeLoaded = false
 
     private val _state = MutableStateFlow(TvPlayerState())
     val state: StateFlow<TvPlayerState> = _state.asStateFlow()
@@ -177,7 +172,7 @@ object TvPlayerManager {
                         it.copy(
                             isActive = false,
                             phase = PlaybackPhase.ERROR,
-                            errorMessage = "CastBeam TV could not play this stream. Try toggling HDR/FFmpeg or switch to Kodi."
+                            errorMessage = "CastBeam TV could not play this stream. Try casting again or switch to Kodi."
                         )
                     }
                 }
@@ -219,54 +214,14 @@ object TvPlayerManager {
         }
     }
 
-    private fun ensureDecoderModeLoaded(appContext: Context) {
-        if (decoderModeLoaded) return
-        decoderModeLoaded = true
-        val saved = appContext.getSharedPreferences(TV_PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_DECODER_MODE, null)
-        val resolved = saved?.let { runCatching { TvDecoderMode.valueOf(it) }.getOrNull() }
-            ?: defaultDecoderMode(appContext)
-        _state.update { it.copy(decoderMode = resolved) }
-    }
-
     @Suppress("DEPRECATION")
-    private fun defaultDecoderMode(appContext: Context): TvDecoderMode {
+    private fun bestDecoderModeForDisplay(appContext: Context): TvDecoderMode {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val dm = appContext.getSystemService(android.hardware.display.DisplayManager::class.java)
             val isHdr = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.isHdr ?: false
             return if (isHdr) TvDecoderMode.HDR_DIRECT else TvDecoderMode.FFMPEG_SW
         }
         return TvDecoderMode.HDR_DIRECT
-    }
-
-    fun toggleDecoderMode() {
-        val current = _state.value
-        val next = if (current.decoderMode == TvDecoderMode.HDR_DIRECT) {
-            TvDecoderMode.FFMPEG_SW
-        } else {
-            TvDecoderMode.HDR_DIRECT
-        }
-        _state.update { it.copy(decoderMode = next) }
-        appContextRef?.let { ctx ->
-            ctx.getSharedPreferences(TV_PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_DECODER_MODE, next.name)
-                .apply()
-            val url = current.url
-            if (!url.isNullOrBlank()) {
-                val resumeMs = current.positionMs
-                mainHandler.post {
-                    val vlc = libVLC
-                    val player = mediaPlayer
-                    if (vlc != null && player != null) {
-                        startMediaInternal(vlc, player, url, resumeMs, next)
-                    } else {
-                        pendingPlayRequest = PendingPlay(url, current.title, resumeMs)
-                        ensureEngineAsync(ctx)
-                    }
-                }
-            }
-        }
     }
 
     fun play(
@@ -288,9 +243,8 @@ object TvPlayerManager {
         }
         val appContext = context.applicationContext
         appContextRef = appContext
-        ensureDecoderModeLoaded(appContext)
         val displayTitle = title.trim().ifBlank { "Cast Stream" }
-        val mode = _state.value.decoderMode
+        val mode = bestDecoderModeForDisplay(appContext)
 
         _state.update {
             it.copy(
@@ -307,7 +261,8 @@ object TvPlayerManager {
                 audioTracks = emptyList(),
                 selectedAudioTrackId = -1,
                 subtitleTracks = emptyList(),
-                selectedSubtitleTrackId = -1
+                selectedSubtitleTrackId = -1,
+                decoderMode = mode
             )
         }
 
