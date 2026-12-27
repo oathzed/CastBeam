@@ -39,13 +39,17 @@ jobs:
 
       - name: Accept Android SDK licenses and install SDK 37
         run: |
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$SDKMANAGER" ]; then
             SDKMANAGER="$(command -v sdkmanager)"
           fi
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-37.0" || "$SDKMANAGER" "platforms;android-37"
+          "$SDKMANAGER" "build-tools;37.0.0" || true
+          if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ ! -e "$SDK_ROOT/platforms/android-37" ]; then
+            ln -s "$SDK_ROOT/platforms/android-37.0" "$SDK_ROOT/platforms/android-37"
+          fi
 
       - name: Restore and verify debug.keystore for consistent CI signing
         env:
@@ -53,19 +57,28 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            echo "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+            if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore; then
+              echo "::error::Failed to decode GitHub secret DEBUG_KEYSTORE_BASE64 as valid base64."
+              exit 1
+            fi
             echo "Restored debug.keystore from GitHub secret DEBUG_KEYSTORE_BASE64"
           elif [ -f debug.keystore ]; then
             echo "Using existing repository debug.keystore"
           elif [ -f debug.keystore.base64 ]; then
-            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+            if ! tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore; then
+              echo "::error::Failed to decode repository debug.keystore.base64 as valid base64."
+              exit 1
+            fi
             echo "Restored debug.keystore from repository debug.keystore.base64"
           else
-            echo "::error::No signing key found! Add DEBUG_KEYSTORE_BASE64 to GitHub Actions Secrets or commit debug.keystore.base64 to the repo. Refusing to generate a random key that would break app updates."
+            echo "::error::No signing key found! Push debug.keystore.base64 to this repository or add DEBUG_KEYSTORE_BASE64 in GitHub Settings -> Secrets and variables -> Actions. Refusing to generate a random key that would break app updates."
             exit 1
           fi
-          KEY_OUTPUT=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey)
-          echo "$KEY_OUTPUT" | grep -E "Alias name:|SHA256:"
+          if ! KEY_OUTPUT=$(LC_ALL=C keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey); then
+            echo "::error::debug.keystore could not be read with password 'android' and alias 'androiddebugkey'."
+            exit 1
+          fi
+          echo "$KEY_OUTPUT" | grep -E "Alias name:|SHA256:" || true
           KEY_SHA256=$(echo "$KEY_OUTPUT" | awk '/SHA256:/ {gsub(/:/, "", $2); print substr($2, 1, 8); exit}')
           echo "KEY_SHORT=${KEY_SHA256:-unknown}" >> "$GITHUB_ENV"
 
@@ -86,12 +99,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts || echo "0.0")
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [ -n "${{ inputs.release_tag }}" ]; then
-            TAG="${{ inputs.release_tag }}"
+          elif [ -n "$INPUT_RELEASE_TAG" ]; then
+            TAG="$INPUT_RELEASE_TAG"
           else
             TAG="v${VERSION_NAME}.${GITHUB_RUN_NUMBER}"
           fi
