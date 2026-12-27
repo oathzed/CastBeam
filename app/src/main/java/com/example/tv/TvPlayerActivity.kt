@@ -2,6 +2,8 @@ package com.example.tv
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -9,17 +11,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,18 +35,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,8 +61,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -76,13 +93,15 @@ import kotlinx.coroutines.delay
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.util.Locale
 
-private const val OSD_AUTO_HIDE_MS = 4_500L
+private const val OSD_AUTO_HIDE_MS = 5_500L
 private const val TV_SEEK_STEP_BACK_MS = -10_000L
 private const val TV_SEEK_STEP_FORWARD_MS = 30_000L
+private const val TV_SCRUB_STEP_MS = 10_000L
 
 /**
  * Fullscreen Leanback video player activity for CastBeam TV Companion.
- * Supports D-pad / Shield TV remote keys and phone-driven HTTP playback control.
+ * Uses native SurfaceView for HDR10/HLG BT.2020 pass-through, supports FFmpeg (avcodec)
+ * software tone-mapping toggle, and provides full D-pad / Shield TV remote focus navigation.
  */
 class TvPlayerActivity : ComponentActivity() {
 
@@ -93,6 +112,10 @@ class TvPlayerActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.setBackgroundDrawableResource(android.R.color.black)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            window.colorMode = ActivityInfo.COLOR_MODE_HDR
+        }
         hideSystemBars()
 
         handlePlayIntent(intent)
@@ -102,16 +125,15 @@ class TvPlayerActivity : ComponentActivity() {
                 val playerState by TvPlayerManager.state.collectAsStateWithLifecycle()
                 val osdVisible by osdVisibleState
                 val interactionTick by osdInteractionTick
+                val effectiveOsdVisible = osdVisible || playerState.phase != PlaybackPhase.PLAYING
 
-                // Keep OSD visible while paused, opening, buffering, stopped, ended, or errored.
-                LaunchedEffect(playerState.phase, osdVisible, interactionTick) {
-                    if (osdVisible && playerState.phase == PlaybackPhase.PLAYING) {
+                LaunchedEffect(playerState.phase, effectiveOsdVisible, interactionTick) {
+                    if (effectiveOsdVisible && playerState.phase == PlaybackPhase.PLAYING) {
                         delay(OSD_AUTO_HIDE_MS)
                         osdVisibleState.value = false
                     }
                 }
 
-                // Close cleanly back to the companion screen when playback stops or finishes.
                 LaunchedEffect(playerState.phase) {
                     if (playerState.phase == PlaybackPhase.STOPPED || playerState.phase == PlaybackPhase.ENDED) {
                         delay(350L)
@@ -125,15 +147,11 @@ class TvPlayerActivity : ComponentActivity() {
 
                 TvPlayerScreen(
                     state = playerState,
-                    osdVisible = osdVisible || playerState.phase != PlaybackPhase.PLAYING,
-                    onRevealOsd = { bumpOsd() },
+                    osdVisible = effectiveOsdVisible,
+                    onInteraction = { bumpOsd() },
                     onTogglePlayPause = {
                         bumpOsd()
                         TvPlayerManager.togglePlayPause()
-                    },
-                    onSeekTo = { target ->
-                        bumpOsd()
-                        TvPlayerManager.seekTo(target)
                     },
                     onSeekBy = { delta ->
                         bumpOsd()
@@ -146,6 +164,10 @@ class TvPlayerActivity : ComponentActivity() {
                     onSelectSubtitle = { id ->
                         bumpOsd()
                         TvPlayerManager.selectSubtitleTrack(id)
+                    },
+                    onToggleDecoder = {
+                        bumpOsd()
+                        TvPlayerManager.toggleDecoderMode()
                     },
                     onRetry = {
                         bumpOsd()
@@ -174,8 +196,12 @@ class TvPlayerActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val state = TvPlayerManager.state.value
+        val osdShown = osdVisibleState.value || state.phase != PlaybackPhase.PLAYING
+
+        // Always handle dedicated hardware media keys regardless of OSD state.
         when (keyCode) {
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_SPACE -> {
                 bumpOsd()
                 TvPlayerManager.togglePlayPause()
                 return true
@@ -205,40 +231,6 @@ class TvPlayerActivity : ComponentActivity() {
                 TvPlayerManager.seekBy(TV_SEEK_STEP_FORWARD_MS)
                 return true
             }
-            KeyEvent.KEYCODE_SPACE -> {
-                bumpOsd()
-                TvPlayerManager.togglePlayPause()
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                if (!osdVisibleState.value && state.isSeekable) {
-                    bumpOsd()
-                    TvPlayerManager.seekBy(TV_SEEK_STEP_BACK_MS)
-                    return true
-                }
-                bumpOsd()
-            }
-            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (!osdVisibleState.value && state.isSeekable) {
-                    bumpOsd()
-                    TvPlayerManager.seekBy(TV_SEEK_STEP_FORWARD_MS)
-                    return true
-                }
-                bumpOsd()
-            }
-            KeyEvent.KEYCODE_DPAD_UP,
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                bumpOsd()
-            }
-            KeyEvent.KEYCODE_DPAD_CENTER,
-            KeyEvent.KEYCODE_ENTER -> {
-                if (!osdVisibleState.value && state.phase == PlaybackPhase.PLAYING) {
-                    bumpOsd()
-                    TvPlayerManager.togglePlayPause()
-                    return true
-                }
-                bumpOsd()
-            }
             KeyEvent.KEYCODE_BACK -> {
                 if (osdVisibleState.value && state.phase == PlaybackPhase.PLAYING) {
                     osdVisibleState.value = false
@@ -249,6 +241,34 @@ class TvPlayerActivity : ComponentActivity() {
                 return true
             }
         }
+
+        // Only intercept D-pad keys while the OSD is hidden; once visible, let Compose
+        // handle all focus navigation and button presses natively.
+        if (!osdShown) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (state.isSeekable) TvPlayerManager.seekBy(TV_SEEK_STEP_BACK_MS)
+                    bumpOsd()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (state.isSeekable) TvPlayerManager.seekBy(TV_SEEK_STEP_FORWARD_MS)
+                    bumpOsd()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER -> {
+                    bumpOsd()
+                    return true
+                }
+            }
+        } else {
+            // Keep the OSD timer alive while navigating between controls.
+            osdInteractionTick.longValue = System.currentTimeMillis()
+        }
+
         return super.onKeyDown(keyCode, event)
     }
 
@@ -295,44 +315,61 @@ class TvPlayerActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TvPlayerScreen(
     state: TvPlayerState,
     osdVisible: Boolean,
-    onRevealOsd: () -> Unit,
+    onInteraction: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onSeekTo: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
     onSelectAudio: (Int) -> Unit,
     onSelectSubtitle: (Int) -> Unit,
+    onToggleDecoder: () -> Unit,
     onRetry: () -> Unit,
     onStopAndClose: () -> Unit
 ) {
     var showAudioDialog by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubValue by remember { mutableLongStateOf(0L) }
 
+    val playPauseFocus = remember { FocusRequester() }
+    val retryFocus = remember { FocusRequester() }
     val videoLayout = remember { mutableStateOf<VLCVideoLayout?>(null) }
+
     DisposableEffect(Unit) {
         onDispose {
             videoLayout.value?.let { TvPlayerManager.detachLayout(it) }
         }
     }
 
+    // Automatically move remote focus onto Play/Pause whenever the OSD opens,
+    // or onto Retry when an error card appears.
+    LaunchedEffect(osdVisible, state.phase, showAudioDialog, showSubtitleDialog) {
+        if (showAudioDialog || showSubtitleDialog) return@LaunchedEffect
+        if (state.phase == PlaybackPhase.ERROR) {
+            delay(80L)
+            runCatching { retryFocus.requestFocus() }
+        } else if (osdVisible) {
+            delay(80L)
+            runCatching { playPauseFocus.requestFocus() }
+        }
+    }
+
     val scrimTop = MaterialTheme.colorScheme.scrim
     val scrimBottom = MaterialTheme.colorScheme.scrim
 
+    // Intentionally NOT clickable/focusable so the root never steals D-pad focus from controls.
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable(onClick = onRevealOsd)
             .testTag("tv_player_root")
     ) {
         AndroidView(
             factory = { ctx ->
                 VLCVideoLayout(ctx).also { layout ->
+                    layout.isFocusable = false
+                    layout.isFocusableInTouchMode = false
                     videoLayout.value = layout
                     TvPlayerManager.attachLayout(layout)
                 }
@@ -344,7 +381,7 @@ private fun TvPlayerScreen(
         if (state.phase == PlaybackPhase.OPENING || state.phase == PlaybackPhase.BUFFERING) {
             Surface(
                 shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f),
+                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                 modifier = Modifier.align(Alignment.Center)
             ) {
@@ -378,12 +415,12 @@ private fun TvPlayerScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .widthIn(max = 520.dp)
+                    .widthIn(max = 540.dp)
                     .padding(32.dp)
             ) {
                 Column(
                     modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(
@@ -397,15 +434,36 @@ private fun TvPlayerScreen(
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TvFocusButton(
                             onClick = onRetry,
+                            isPrimary = true,
+                            focusRequester = retryFocus,
                             modifier = Modifier.testTag("tv_player_retry_button")
                         ) {
                             Text(stringResource(R.string.tv_player_retry))
                         }
-                        OutlinedButton(
+                        TvFocusButton(
+                            onClick = onToggleDecoder,
+                            isPrimary = false,
+                            modifier = Modifier.testTag("tv_player_error_decoder_button")
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (state.decoderMode == TvDecoderMode.HDR_DIRECT) {
+                                        R.string.tv_player_decoder_ffmpeg
+                                    } else {
+                                        R.string.tv_player_decoder_hdr
+                                    }
+                                )
+                            )
+                        }
+                        TvFocusButton(
                             onClick = onStopAndClose,
+                            isPrimary = false,
                             modifier = Modifier.testTag("tv_player_error_close_button")
                         ) {
                             Text(stringResource(R.string.tv_player_close))
@@ -430,7 +488,7 @@ private fun TvPlayerScreen(
                         .align(Alignment.TopCenter)
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(scrimTop.copy(alpha = 0.85f), Color.Transparent)
+                                colors = listOf(scrimTop.copy(alpha = 0.88f), Color.Transparent)
                             )
                         )
                         .padding(horizontal = 32.dp, vertical = 24.dp),
@@ -480,93 +538,66 @@ private fun TvPlayerScreen(
                             )
                         }
                     }
-                    IconButton(
+                    TvFocusIconButton(
                         onClick = onStopAndClose,
+                        onFocused = onInteraction,
+                        contentDescription = stringResource(R.string.tv_player_close),
+                        iconRes = AppIcons.Close,
                         modifier = Modifier.testTag("tv_player_close_button")
-                    ) {
-                        Icon(
-                            painter = painterResource(AppIcons.Close),
-                            contentDescription = stringResource(R.string.tv_player_close),
-                            tint = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
+                    )
                 }
 
-                // Bottom scrim + seekbar + transport controls
+                // Bottom scrim + D-pad seekbar + transport controls
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter)
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, scrimBottom.copy(alpha = 0.90f))
+                                colors = listOf(Color.Transparent, scrimBottom.copy(alpha = 0.92f))
                             )
                         )
                         .padding(horizontal = 32.dp, vertical = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    val displayPos = if (isScrubbing) scrubValue else state.positionMs
-                    val duration = state.durationMs
-                    if (duration > 0L) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = formatDurationMs(displayPos),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Slider(
-                                value = displayPos.coerceIn(0L, duration).toFloat(),
-                                valueRange = 0f..duration.toFloat(),
-                                onValueChange = {
-                                    isScrubbing = true
-                                    scrubValue = it.toLong()
-                                    onRevealOsd()
-                                },
-                                onValueChangeFinished = {
-                                    val target = scrubValue
-                                    isScrubbing = false
-                                    onSeekTo(target)
-                                },
-                                enabled = state.isSeekable,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("tv_player_seek_slider")
-                            )
-                            Text(
-                                text = formatDurationMs(duration),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                    if (state.durationMs > 0L) {
+                        TvSeekBar(
+                            positionMs = state.positionMs,
+                            durationMs = state.durationMs,
+                            enabled = state.isSeekable,
+                            onStep = { delta ->
+                                onInteraction()
+                                onSeekBy(delta)
+                            },
+                            onTogglePlayPause = onTogglePlayPause,
+                            onFocused = onInteraction
+                        )
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            FilledTonalIconButton(
+                            TvFocusIconButton(
                                 onClick = { onSeekBy(TV_SEEK_STEP_BACK_MS) },
+                                onFocused = onInteraction,
                                 enabled = state.isSeekable,
+                                contentDescription = stringResource(R.string.tv_player_rewind),
+                                iconRes = AppIcons.Replay10,
                                 modifier = Modifier.testTag("tv_player_rewind_button")
-                            ) {
-                                Icon(
-                                    painter = painterResource(AppIcons.Replay10),
-                                    contentDescription = stringResource(R.string.tv_player_rewind)
-                                )
-                            }
+                            )
 
-                            Button(
+                            TvFocusButton(
                                 onClick = onTogglePlayPause,
+                                isPrimary = true,
                                 shape = CircleShape,
+                                focusRequester = playPauseFocus,
+                                onFocused = onInteraction,
                                 modifier = Modifier
                                     .height(52.dp)
                                     .testTag("tv_player_play_pause_button")
@@ -594,19 +625,19 @@ private fun TvPlayerScreen(
                                 )
                             }
 
-                            FilledTonalIconButton(
+                            TvFocusIconButton(
                                 onClick = { onSeekBy(TV_SEEK_STEP_FORWARD_MS) },
+                                onFocused = onInteraction,
                                 enabled = state.isSeekable,
+                                contentDescription = stringResource(R.string.tv_player_forward),
+                                iconRes = AppIcons.Forward30,
                                 modifier = Modifier.testTag("tv_player_forward_button")
-                            ) {
-                                Icon(
-                                    painter = painterResource(AppIcons.Forward30),
-                                    contentDescription = stringResource(R.string.tv_player_forward)
-                                )
-                            }
+                            )
 
-                            OutlinedButton(
+                            TvFocusButton(
                                 onClick = onStopAndClose,
+                                isPrimary = false,
+                                onFocused = onInteraction,
                                 modifier = Modifier.testTag("tv_player_stop_button")
                             ) {
                                 Icon(
@@ -623,9 +654,37 @@ private fun TvPlayerScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            TvFocusButton(
+                                onClick = onToggleDecoder,
+                                isPrimary = false,
+                                onFocused = onInteraction,
+                                modifier = Modifier.testTag("tv_player_decoder_button")
+                            ) {
+                                Icon(
+                                    painter = painterResource(AppIcons.Memory),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    stringResource(
+                                        if (state.decoderMode == TvDecoderMode.HDR_DIRECT) {
+                                            R.string.tv_player_decoder_hdr
+                                        } else {
+                                            R.string.tv_player_decoder_ffmpeg
+                                        }
+                                    )
+                                )
+                            }
+
                             if (state.audioTracks.isNotEmpty()) {
-                                OutlinedButton(
-                                    onClick = { showAudioDialog = true },
+                                TvFocusButton(
+                                    onClick = {
+                                        onInteraction()
+                                        showAudioDialog = true
+                                    },
+                                    isPrimary = false,
+                                    onFocused = onInteraction,
                                     modifier = Modifier.testTag("tv_player_audio_button")
                                 ) {
                                     Icon(
@@ -637,9 +696,15 @@ private fun TvPlayerScreen(
                                     Text(stringResource(R.string.tv_player_audio))
                                 }
                             }
+
                             if (state.subtitleTracks.isNotEmpty()) {
-                                OutlinedButton(
-                                    onClick = { showSubtitleDialog = true },
+                                TvFocusButton(
+                                    onClick = {
+                                        onInteraction()
+                                        showSubtitleDialog = true
+                                    },
+                                    isPrimary = false,
+                                    onFocused = onInteraction,
                                     modifier = Modifier.testTag("tv_player_subtitles_button")
                                 ) {
                                     Icon(
@@ -686,6 +751,185 @@ private fun TvPlayerScreen(
 }
 
 @Composable
+private fun TvSeekBar(
+    positionMs: Long,
+    durationMs: Long,
+    enabled: Boolean,
+    onStep: (Long) -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onFocused: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val fraction = if (durationMs > 0L) {
+        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val focusColor = MaterialTheme.colorScheme.primary
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = formatDurationMs(positionMs),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(32.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .border(
+                    width = if (focused) 2.5.dp else 0.dp,
+                    color = if (focused) focusColor else Color.Transparent,
+                    shape = RoundedCornerShape(999.dp)
+                )
+                .padding(horizontal = 8.dp)
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocused()
+                }
+                .onPreviewKeyEvent { keyEvent ->
+                    if (!enabled || keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when (keyEvent.key) {
+                        Key.DirectionLeft -> {
+                            onStep(-TV_SCRUB_STEP_MS)
+                            true
+                        }
+                        Key.DirectionRight -> {
+                            onStep(TV_SCRUB_STEP_MS)
+                            true
+                        }
+                        Key.DirectionCenter, Key.Enter -> {
+                            onTogglePlayPause()
+                            true
+                        }
+                        else -> false
+                    }
+                }
+                .focusable(enabled = enabled)
+                .testTag("tv_player_seek_bar"),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (focused) 10.dp else 6.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(fraction)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+            }
+        }
+        Text(
+            text = formatDurationMs(durationMs),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun TvFocusButton(
+    onClick: () -> Unit,
+    isPrimary: Boolean,
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(999.dp),
+    focusRequester: FocusRequester? = null,
+    onFocused: () -> Unit = {},
+    content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(targetValue = if (focused) 1.07f else 1f, label = "tvBtnScale")
+    val ringColor = MaterialTheme.colorScheme.onSurface
+
+    val baseModifier = modifier
+        .scale(scale)
+        .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
+        .onFocusChanged {
+            focused = it.isFocused
+            if (it.isFocused) onFocused()
+        }
+        .border(
+            width = if (focused) 3.dp else 0.dp,
+            color = if (focused) ringColor else Color.Transparent,
+            shape = shape
+        )
+
+    if (isPrimary) {
+        Button(
+            onClick = onClick,
+            shape = shape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
+            ),
+            modifier = baseModifier,
+            content = content
+        )
+    } else {
+        OutlinedButton(
+            onClick = onClick,
+            shape = shape,
+            border = BorderStroke(
+                width = if (focused) 0.dp else 1.dp,
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.8f)
+            ),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.72f),
+                contentColor = if (focused) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+            ),
+            modifier = baseModifier,
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun TvFocusIconButton(
+    onClick: () -> Unit,
+    contentDescription: String,
+    iconRes: Int,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onFocused: () -> Unit = {}
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(targetValue = if (focused) 1.1f else 1f, label = "tvIconScale")
+
+    FilledTonalIconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier
+            .size(48.dp)
+            .scale(scale)
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            }
+            .border(
+                width = if (focused) 3.dp else 0.dp,
+                color = if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                shape = CircleShape
+            )
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = contentDescription,
+            modifier = Modifier.size(24.dp)
+        )
+    }
+}
+
+@Composable
 private fun TrackPickerDialog(
     title: String,
     tracks: List<TrackOption>,
@@ -693,16 +937,34 @@ private fun TrackPickerDialog(
     onSelect: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(tracks) {
+        delay(80L)
+        runCatching { firstFocus.requestFocus() }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
             LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.widthIn(max = 420.dp)
             ) {
-                items(tracks, key = { it.id }) { track ->
+                itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
                     val selected = track.id == selectedId
+                    var focused by remember { mutableStateOf(false) }
+                    val itemModifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .let { if (index == 0) it.focusRequester(firstFocus) else it }
+                        .onFocusChanged { focused = it.isFocused }
+                        .border(
+                            width = if (focused) 3.dp else 0.dp,
+                            color = if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable { onSelect(track.id) }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = if (selected) {
@@ -710,11 +972,7 @@ private fun TrackPickerDialog(
                         } else {
                             MaterialTheme.colorScheme.surfaceContainerHigh
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .focusable()
-                            .clickable { onSelect(track.id) }
+                        modifier = itemModifier
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),

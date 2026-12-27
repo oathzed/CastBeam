@@ -2,6 +2,7 @@ package com.example.tv
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -17,6 +18,22 @@ import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
 
 private const val TV_PLAYER_TAG = "TvPlayerManager"
+private const val TV_PREFS_NAME = "castbeam_tv_player"
+private const val KEY_DECODER_MODE = "decoder_mode"
+
+/**
+ * Video decoding pipeline for the built-in TV player.
+ * LibVLC bundles FFmpeg (libavcodec/libavformat/libswscale).
+ *
+ * - [HDR_DIRECT]: Native SurfaceView + MediaCodec HW pass-through (zero-copy HDR10/HLG BT.2020 on HDR TVs),
+ *   falling back to FFmpeg automatically for unsupported codecs.
+ * - [FFMPEG_SW]: Forces LibVLC's bundled FFmpeg (avcodec) software decoder so HDR streams are
+ *   tone-mapped through the OpenGL pipeline on SDR displays or buggy HW decoders.
+ */
+enum class TvDecoderMode(val label: String) {
+    HDR_DIRECT("HDR Direct"),
+    FFMPEG_SW("FFmpeg")
+}
 
 data class TvPlayerState(
     val isActive: Boolean = false,
@@ -33,11 +50,12 @@ data class TvPlayerState(
     val audioTracks: List<TrackOption> = emptyList(),
     val selectedAudioTrackId: Int = -1,
     val subtitleTracks: List<TrackOption> = emptyList(),
-    val selectedSubtitleTrackId: Int = -1
+    val selectedSubtitleTrackId: Int = -1,
+    val decoderMode: TvDecoderMode = TvDecoderMode.HDR_DIRECT
 )
 
 /**
- * Manages the built-in LibVLC video player inside CastBeam TV Companion so phones
+ * Manages the built-in LibVLC/FFmpeg video player inside CastBeam TV Companion so phones
  * can cast directly to the TV app without requiring Kodi.
  */
 object TvPlayerManager {
@@ -65,6 +83,9 @@ object TvPlayerManager {
 
     @Volatile
     private var appContextRef: Context? = null
+
+    @Volatile
+    private var decoderModeLoaded = false
 
     private val _state = MutableStateFlow(TvPlayerState())
     val state: StateFlow<TvPlayerState> = _state.asStateFlow()
@@ -156,7 +177,7 @@ object TvPlayerManager {
                         it.copy(
                             isActive = false,
                             phase = PlaybackPhase.ERROR,
-                            errorMessage = "CastBeam TV could not play this stream. Try casting again or switch to Kodi."
+                            errorMessage = "CastBeam TV could not play this stream. Try toggling HDR/FFmpeg or switch to Kodi."
                         )
                     }
                 }
@@ -198,6 +219,56 @@ object TvPlayerManager {
         }
     }
 
+    private fun ensureDecoderModeLoaded(appContext: Context) {
+        if (decoderModeLoaded) return
+        decoderModeLoaded = true
+        val saved = appContext.getSharedPreferences(TV_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DECODER_MODE, null)
+        val resolved = saved?.let { runCatching { TvDecoderMode.valueOf(it) }.getOrNull() }
+            ?: defaultDecoderMode(appContext)
+        _state.update { it.copy(decoderMode = resolved) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun defaultDecoderMode(appContext: Context): TvDecoderMode {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val dm = appContext.getSystemService(android.hardware.display.DisplayManager::class.java)
+            val isHdr = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.isHdr ?: false
+            return if (isHdr) TvDecoderMode.HDR_DIRECT else TvDecoderMode.FFMPEG_SW
+        }
+        return TvDecoderMode.HDR_DIRECT
+    }
+
+    fun toggleDecoderMode() {
+        val current = _state.value
+        val next = if (current.decoderMode == TvDecoderMode.HDR_DIRECT) {
+            TvDecoderMode.FFMPEG_SW
+        } else {
+            TvDecoderMode.HDR_DIRECT
+        }
+        _state.update { it.copy(decoderMode = next) }
+        appContextRef?.let { ctx ->
+            ctx.getSharedPreferences(TV_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_DECODER_MODE, next.name)
+                .apply()
+            val url = current.url
+            if (!url.isNullOrBlank()) {
+                val resumeMs = current.positionMs
+                mainHandler.post {
+                    val vlc = libVLC
+                    val player = mediaPlayer
+                    if (vlc != null && player != null) {
+                        startMediaInternal(vlc, player, url, resumeMs, next)
+                    } else {
+                        pendingPlayRequest = PendingPlay(url, current.title, resumeMs)
+                        ensureEngineAsync(ctx)
+                    }
+                }
+            }
+        }
+    }
+
     fun play(
         context: Context,
         streamUrl: String,
@@ -217,7 +288,9 @@ object TvPlayerManager {
         }
         val appContext = context.applicationContext
         appContextRef = appContext
+        ensureDecoderModeLoaded(appContext)
         val displayTitle = title.trim().ifBlank { "Cast Stream" }
+        val mode = _state.value.decoderMode
 
         _state.update {
             it.copy(
@@ -241,7 +314,7 @@ object TvPlayerManager {
         val player = mediaPlayer
         val vlc = libVLC
         if (player != null && vlc != null) {
-            mainHandler.post { startMediaInternal(vlc, player, cleanedUrl, startTimeMs) }
+            mainHandler.post { startMediaInternal(vlc, player, cleanedUrl, startTimeMs, mode) }
         } else {
             pendingPlayRequest = PendingPlay(cleanedUrl, displayTitle, startTimeMs)
             ensureEngineAsync(appContext)
@@ -265,7 +338,9 @@ object TvPlayerManager {
             }
             runCatching {
                 player.detachViews()
-                player.attachViews(layout, null, false, true)
+                // SurfaceView (useTextureView = false) enables true 10-bit BT.2020 HDR overlay pass-through
+                // instead of flattening video into an 8-bit SDR sRGB TextureView.
+                player.attachViews(layout, null, true, false)
                 if (player.isPlaying) {
                     player.updateVideoSurfaces()
                 }
@@ -398,12 +473,14 @@ object TvPlayerManager {
         }
         Thread({
             try {
+                // LibVLC bundles FFmpeg (libavcodec, libavformat, libswscale).
                 val options = arrayListOf(
                     "--no-drop-late-frames",
                     "--no-skip-frames",
                     "--network-caching=1500",
                     "--http-reconnect",
                     "--aout=android_audiotrack",
+                    "--avcodec-threads=0",
                     "--avcodec-hw=any",
                     "--freetype-rel-fontsize=18"
                 )
@@ -420,12 +497,18 @@ object TvPlayerManager {
 
                 mainHandler.post {
                     attachedLayout?.let { layout ->
-                        runCatching { player.attachViews(layout, null, false, true) }
+                        runCatching { player.attachViews(layout, null, true, false) }
                     }
                     val pending = pendingPlayRequest
                     pendingPlayRequest = null
                     if (pending != null) {
-                        startMediaInternal(vlc, player, pending.url, pending.startTimeMs)
+                        startMediaInternal(
+                            vlc,
+                            player,
+                            pending.url,
+                            pending.startTimeMs,
+                            _state.value.decoderMode
+                        )
                     }
                 }
             } catch (t: Throwable) {
@@ -451,20 +534,34 @@ object TvPlayerManager {
         vlc: LibVLC,
         player: MediaPlayer,
         streamUrl: String,
-        startTimeMs: Long
+        startTimeMs: Long,
+        decoderMode: TvDecoderMode
     ) {
         try {
             pendingResumeMs = startTimeMs.coerceAtLeast(0L)
             attachedLayout?.let { layout ->
                 runCatching {
                     player.detachViews()
-                    player.attachViews(layout, null, false, true)
+                    // Always use SurfaceView (useTextureView = false) for accurate HDR/BT.2020 color output.
+                    player.attachViews(layout, null, true, false)
                 }
             }
             val media = Media(vlc, Uri.parse(streamUrl)).apply {
-                setHWDecoderEnabled(true, false)
                 addOption(":network-caching=1500")
                 addOption(":http-reconnect")
+                addOption(":avcodec-threads=0")
+                if (decoderMode == TvDecoderMode.FFMPEG_SW) {
+                    // Force LibVLC's bundled FFmpeg (avcodec) software decode so HDR streams
+                    // are tone-mapped cleanly on SDR displays or buggy HW MediaCodec drivers.
+                    setHWDecoderEnabled(false, true)
+                    addOption(":codec=avcodec,all")
+                    addOption(":avcodec-hw=none")
+                    addOption(":avcodec-skiploopfilter=0")
+                } else {
+                    // MediaCodec HW pass-through on SurfaceView for zero-copy HDR10/HLG BT.2020 output.
+                    setHWDecoderEnabled(true, false)
+                    addOption(":avcodec-hw=any")
+                }
                 if (startTimeMs > 2_000L) {
                     addOption(":start-time=${startTimeMs / 1000L}")
                 }
