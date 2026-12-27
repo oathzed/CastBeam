@@ -47,31 +47,27 @@ jobs:
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-37.0" || "$SDKMANAGER" "platforms;android-37"
 
-      - name: Restore debug.keystore for consistent CI signing
+      - name: Restore and verify debug.keystore for consistent CI signing
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -f debug.keystore ]; then
-            echo "Using existing debug.keystore"
-          elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+          set -euo pipefail
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             echo "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
             echo "Restored debug.keystore from GitHub secret DEBUG_KEYSTORE_BASE64"
+          elif [ -f debug.keystore ]; then
+            echo "Using existing repository debug.keystore"
           elif [ -f debug.keystore.base64 ]; then
             tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
             echo "Restored debug.keystore from repository debug.keystore.base64"
           else
-            echo "::warning::No debug.keystore or debug.keystore.base64 found; generating a new ephemeral key. Updates over existing installs will fail with a signature conflict."
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+            echo "::error::No signing key found! Add DEBUG_KEYSTORE_BASE64 to GitHub Actions Secrets or commit debug.keystore.base64 to the repo. Refusing to generate a random key that would break app updates."
+            exit 1
           fi
-          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Alias name:|SHA256:" || true
+          KEY_OUTPUT=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey)
+          echo "$KEY_OUTPUT" | grep -E "Alias name:|SHA256:"
+          KEY_SHA256=$(echo "$KEY_OUTPUT" | awk '/SHA256:/ {gsub(/:/, "", $2); print substr($2, 1, 8); exit}')
+          echo "KEY_SHORT=${KEY_SHA256:-unknown}" >> "$GITHUB_ENV"
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -105,6 +101,6 @@ jobs:
           else
             gh release create "$TAG" "CastBeam-${TAG}.apk" \
               --title "CastBeam ${TAG}" \
-              --notes "Automated debug APK build from workflow run #${GITHUB_RUN_NUMBER}." \
+              --notes "Automated debug APK build from workflow run #${GITHUB_RUN_NUMBER} (signing key: \`${KEY_SHORT:-unknown}\`)." \
               --latest
           fi

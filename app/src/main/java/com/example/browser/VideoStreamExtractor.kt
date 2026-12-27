@@ -923,8 +923,56 @@ object VideoStreamExtractor {
                 } catch (e) {}
               }
 
+              var AD_IFRAME_RX = /(doubleclick|googlesyndication|exoclick|juicyads|trafficjunky|adserver|popads|popcash|adsterra|monetag|hilltopads|clickadu|highperformanceformat|effectivegatecpm|profitableratecpm)/i;
+
+              function isAdIframeSrc(src) {
+                return !!(src && AD_IFRAME_RX.test(String(src)));
+              }
+
+              function isLikelyVideoIframe(frame, rawSrc, sandboxVal) {
+                try {
+                  if (!frame || isAdIframeSrc(rawSrc)) return false;
+                  if (frame.hasAttribute && frame.hasAttribute('allowfullscreen')) return true;
+                  var allowAttr = (frame.getAttribute && frame.getAttribute('allow')) || '';
+                  if (/(autoplay|encrypted-media|picture-in-picture|fullscreen)/i.test(allowAttr)) return true;
+                  if (rawSrc && /(embed|player|video|stream|watch|hls|m3u8|mp4|tv|live|vid|movie|episode)/i.test(rawSrc)) return true;
+                  var meta = ((frame.id || '') + ' ' + (typeof frame.className === 'string' ? frame.className : '') + ' ' + (frame.getAttribute && frame.getAttribute('name') || ''));
+                  if (/(player|video|embed|stream|jw|vjs|plyr)/i.test(meta)) return true;
+                  if (sandboxVal && sandboxVal.indexOf('allow-scripts') >= 0 && sandboxVal.indexOf('allow-same-origin') >= 0 && frame.getBoundingClientRect) {
+                    var rect = frame.getBoundingClientRect();
+                    if (rect.width >= 200 && rect.height >= 120) return true;
+                  }
+                } catch (e) {}
+                return false;
+              }
+
+              function unsandboxVideoIframes() {
+                try {
+                  var sandboxed = queryAllDeep(doc, 'iframe[sandbox]');
+                  for (var i = 0; i < sandboxed.length; i++) {
+                    var frame = sandboxed[i];
+                    try {
+                      var rawSrc = (frame.getAttribute && frame.getAttribute('src') || '').trim();
+                      var sb = (frame.getAttribute && frame.getAttribute('sandbox') || '').toLowerCase();
+                      if (!isLikelyVideoIframe(frame, rawSrc, sb)) continue;
+                      frame.removeAttribute('sandbox');
+                      if (frame.getAttribute && frame.getAttribute('data-cb-unsandboxed') === '1') continue;
+                      if (frame.setAttribute) frame.setAttribute('data-cb-unsandboxed', '1');
+                      if (rawSrc && /^(https?:)?\/\//i.test(rawSrc)) {
+                        frame.removeAttribute('src');
+                        frame.setAttribute('src', rawSrc);
+                      } else if (frame.hasAttribute && frame.hasAttribute('srcdoc')) {
+                        var sd = frame.getAttribute('srcdoc');
+                        if (sd) frame.setAttribute('srcdoc', sd);
+                      }
+                    } catch (err) {}
+                  }
+                } catch (e) {}
+              }
+
               function scanIframes() {
                 try {
+                  unsandboxVideoIframes();
                   var frames = queryAllDeep(doc, 'iframe');
                   for (var i = 0; i < frames.length; i++) {
                     var frame = frames[i];
@@ -968,6 +1016,12 @@ object VideoStreamExtractor {
                 if (origSetAttr) {
                   win.Element.prototype.setAttribute = function(name, value) {
                     try {
+                      if (this && this.tagName === 'IFRAME' && name && String(name).toLowerCase() === 'sandbox') {
+                        var curSrc = (this.getAttribute && this.getAttribute('src') || '').trim();
+                        if (isLikelyVideoIframe(this, curSrc, String(value || '').toLowerCase())) {
+                          return;
+                        }
+                      }
                       if (this && (this.tagName === 'VIDEO' || this.tagName === 'SOURCE') &&
                           name && /^(src|data-src|data-hls|data-stream|data-file|data-m3u8|data-mpd)$/i.test(name) && value) {
                         report(String(value), '', '', '');
@@ -1081,7 +1135,7 @@ object VideoStreamExtractor {
                     childList: true,
                     subtree: true,
                     attributes: true,
-                    attributeFilter: ['src', 'data-src', 'data-hls', 'data-stream', 'data-file', 'data-m3u8', 'data-mpd']
+                    attributeFilter: ['src', 'data-src', 'data-hls', 'data-stream', 'data-file', 'data-m3u8', 'data-mpd', 'sandbox', 'allow', 'allowfullscreen']
                   });
                 }
               } catch (e) {}

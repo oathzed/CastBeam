@@ -802,26 +802,10 @@ object AdBlockEngine {
                 if (!window.__castBeamUboInstalled) {
                   window.__castBeamUboInstalled = true;
 
-                  // 1. Defuse automatic (non-user-gesture) popup/popunder window.open calls.
-                  // User-initiated clicks pass through to WebChromeClient.onCreateWindow where
-                  // AdBlockEngine.isPopupOrAdUrl filters ad/popup domains while allowing real links.
-                  var origOpen = window.open;
-                  window.open = function(url, name, specs) {
-                    try {
-                      var hasGesture = !(navigator.userActivation) || navigator.userActivation.isActive;
-                      if (!hasGesture) {
-                        var u = (url || '').toString().trim();
-                        return {
-                          closed: false,
-                          focus: function(){},
-                          blur: function(){},
-                          close: function(){ this.closed = true; },
-                          location: { href: u }
-                        };
-                      }
-                    } catch (e) {}
-                    return origOpen ? origOpen.apply(window, arguments) : null;
-                  };
+                  // 1. Popup/popunder blocking is handled natively in BrowserScreen's
+                  // WebChromeClient.onCreateWindow (which blocks non-user-gesture popups and
+                  // filters user-clicked popups via AdBlockEngine.isPopupOrAdUrl) so window.open
+                  // remains genuine native Chromium and doesn't trip player sandbox detectors.
 
                   // 2. Strip invisible clickjack overlays positioned over players/viewport (never hide video/iframe players!)
                   var cleanOverlays = function() {
