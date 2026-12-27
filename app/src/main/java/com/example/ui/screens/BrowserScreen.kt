@@ -1386,13 +1386,39 @@ private fun createConfiguredWebView(
                     return false
                 }
 
-                // Never load hitTestResult.extra directly for SRC_IMAGE_ANCHOR_TYPE or IMAGE_TYPE:
-                // on Android WebView, hit.extra returns the <img> src URL instead of the <a href> link.
-                // Using a short-lived transport WebView resolves the real navigation URL for both
-                // <a target="_blank"><img></a> and window.open(...) clicks, just like Chrome.
+                val pageUrlAtClick = getPageUrl()
+
+                fun navigateIfAllowed(targetUrl: String?) {
+                    val cleaned = targetUrl?.trim().orEmpty()
+                    if (!cleaned.startsWith("http://", ignoreCase = true) &&
+                        !cleaned.startsWith("https://", ignoreCase = true)
+                    ) {
+                        return
+                    }
+                    val isVideoTarget = VideoStreamExtractor.inspect(cleaned)
+                        ?.let { !it.isJunk } == true
+                    val blockedByAdBlock = isAdBlockEnabled() && !isVideoTarget &&
+                        AdBlockEngine.isPopupOrAdUrl(cleaned, pageUrlAtClick)
+                    if (blockedByAdBlock) {
+                        mainHandler.post { onAdBlocked() }
+                    } else {
+                        mainHandler.post {
+                            if (pageUrlAtClick.startsWith("http://", ignoreCase = true) ||
+                                pageUrlAtClick.startsWith("https://", ignoreCase = true)
+                            ) {
+                                view.loadUrl(cleaned, mapOf("Referer" to pageUrlAtClick))
+                            } else {
+                                view.loadUrl(cleaned)
+                            }
+                        }
+                    }
+                }
+
+                // Resolve target="_blank", <a target="_blank"><img></a>, and window.open(...) links
+                // through a short-lived transport WebView so we always capture the REAL link URL
+                // instead of the thumbnail image src from hitTestResult.extra.
                 val transport = resultMsg?.obj as? WebView.WebViewTransport
                 if (transport != null) {
-                    val pageUrlAtClick = getPageUrl()
                     val tempWebView = WebView(view.context)
                     var handled = false
 
@@ -1407,31 +1433,50 @@ private fun createConfiguredWebView(
 
                     fun handleTargetUrl(targetUrl: String?) {
                         if (handled) return
-                        handled = true
                         val cleaned = targetUrl?.trim().orEmpty()
-                        if (cleaned.startsWith("http://", ignoreCase = true) ||
-                            cleaned.startsWith("https://", ignoreCase = true)
-                        ) {
-                            val isVideoTarget = VideoStreamExtractor.inspect(cleaned)
-                                ?.let { !it.isJunk } == true
-                            val blockedByAdBlock = isAdBlockEnabled() && !isVideoTarget &&
-                                AdBlockEngine.isPopupOrAdUrl(cleaned, pageUrlAtClick)
-                            if (blockedByAdBlock) {
-                                mainHandler.post { onAdBlocked() }
-                            } else {
-                                mainHandler.post { view.loadUrl(cleaned) }
-                            }
+                        // Ignore blank / about:blank placeholder navigations so JS redirects
+                        // (e.g. const w = window.open(""); w.location.href = url) can complete.
+                        if (cleaned.isEmpty() || cleaned.equals("about:blank", ignoreCase = true)) {
+                            return
                         }
+                        if (!cleaned.startsWith("http://", ignoreCase = true) &&
+                            !cleaned.startsWith("https://", ignoreCase = true)
+                        ) {
+                            return
+                        }
+                        handled = true
+                        navigateIfAllowed(cleaned)
                         cleanupTemp()
                     }
 
-                    tempWebView.settings.javaScriptEnabled = false
+                    tempWebView.settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        userAgentString = view.settings.userAgentString
+                    }
+                    tempWebView.webChromeClient = object : WebChromeClient() {
+                        override fun onCreateWindow(
+                            v: WebView?,
+                            d: Boolean,
+                            g: Boolean,
+                            msg: android.os.Message?
+                        ): Boolean = false
+                    }
                     tempWebView.webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             v: WebView?,
                             request: WebResourceRequest?
                         ): Boolean {
-                            handleTargetUrl(request?.url?.toString())
+                            val nextUrl = request?.url?.toString()?.trim().orEmpty()
+                            if (nextUrl.isEmpty() || nextUrl.equals("about:blank", ignoreCase = true)) {
+                                return false
+                            }
+                            if (nextUrl.startsWith("http://", ignoreCase = true) ||
+                                nextUrl.startsWith("https://", ignoreCase = true)
+                            ) {
+                                handleTargetUrl(nextUrl)
+                                return true
+                            }
                             return true
                         }
 
@@ -1440,9 +1485,7 @@ private fun createConfiguredWebView(
                             url: String?,
                             favicon: Bitmap?
                         ) {
-                            if (!url.isNullOrBlank() && url != "about:blank") {
-                                handleTargetUrl(url)
-                            }
+                            handleTargetUrl(url)
                         }
                     }
                     // Safety net so an empty/aborted window.open() never leaks a WebView.
@@ -1451,27 +1494,22 @@ private fun createConfiguredWebView(
                             handled = true
                             cleanupTemp()
                         }
-                    }, 4_000L)
+                    }, 8_000L)
 
                     transport.webView = tempWebView
                     resultMsg.sendToTarget()
                     return true
                 }
 
-                val hit = view.hitTestResult
-                val extra = hit?.extra
-                // Fallback only for plain text anchor hits (never image hits).
-                if (hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE &&
-                    !extra.isNullOrBlank() &&
-                    (extra.startsWith("http://", true) || extra.startsWith("https://", true))
-                ) {
-                    val isVideoTarget = VideoStreamExtractor.inspect(extra)?.let { !it.isJunk } == true
-                    if (!isAdBlockEnabled() || isVideoTarget || !AdBlockEngine.isPopupOrAdUrl(extra, getPageUrl())) {
-                        view.loadUrl(extra)
-                    } else {
-                        mainHandler.post { onAdBlocked() }
-                    }
+                // Fallback when no WebViewTransport was supplied: resolve the actual <a href>
+                // for both text and image links via requestFocusNodeHref.
+                val hrefMsg = mainHandler.obtainMessage()
+                hrefMsg.target = android.os.Handler(mainHandler.looper) { msg ->
+                    val hrefUrl = msg.data?.getString("url")
+                    navigateIfAllowed(hrefUrl)
+                    true
                 }
+                view.requestFocusNodeHref(hrefMsg)
                 return false
             }
         }

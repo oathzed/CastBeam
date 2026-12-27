@@ -634,7 +634,7 @@ object AdBlockEngine {
                 map = snap.blockHosts,
                 reqHost = targetHost,
                 pageHost = pageHost,
-                isThirdParty = true,
+                isThirdParty = isThirdParty,
                 resourceType = AdResourceType.SUBDOCUMENT,
                 matchPopupOnlyRules = true
             ) ||
@@ -643,7 +643,7 @@ object AdBlockEngine {
                 reqHost = targetHost,
                 lowerUrl = lowerUrl,
                 pageHost = pageHost,
-                isThirdParty = true,
+                isThirdParty = isThirdParty,
                 resourceType = AdResourceType.OTHER,
                 matchPopupOnlyRules = true
             ) ||
@@ -651,7 +651,7 @@ object AdBlockEngine {
                 buckets = snap.blockUrlBuckets,
                 lowerUrl = lowerUrl,
                 pageHost = pageHost,
-                isThirdParty = true,
+                isThirdParty = isThirdParty,
                 resourceType = AdResourceType.OTHER,
                 matchPopupOnlyRules = true
             )
