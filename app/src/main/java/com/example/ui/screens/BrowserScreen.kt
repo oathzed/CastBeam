@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,6 +57,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -161,6 +163,7 @@ class BrowserWebViewHolder {
     val autoRetriedHosts: MutableSet<String> = mutableSetOf()
 
     var onAdBlocked: () -> Unit = {}
+    var onPopupBlocked: (url: String, referer: String) -> Unit = { _, _ -> }
     var onRememberVideoHost: (DetectedStream) -> Unit = {}
     var isAdBlockEnabled: () -> Boolean = { true }
     var onPageStarted: (String) -> Unit = {}
@@ -337,6 +340,7 @@ fun BrowserScreen(
     var lastLoadedUrl by remember(effectiveTabId) { mutableStateOf(holder.lastLoadedUrl) }
     var mainFrameError by remember(effectiveTabId) { mutableStateOf(holder.mainFrameError) }
     var blockedOnPageCount by remember(effectiveTabId) { mutableIntStateOf(holder.blockedOnPageCount) }
+    var blockedPopupNotice by remember(effectiveTabId) { mutableStateOf<Pair<String, String>?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var pendingBookmarkEditor by remember { mutableStateOf<BookmarkEditorRequest?>(null) }
     var isAddressFocused by remember { mutableStateOf(false) }
@@ -461,6 +465,9 @@ fun BrowserScreen(
             blockedOnPageCount += 1
             holder.blockedOnPageCount = blockedOnPageCount
         }
+        holder.onPopupBlocked = { url, referer ->
+            blockedPopupNotice = url to referer
+        }
         holder.onPageStarted = { url ->
             isLoading = true
             loadProgress = 10
@@ -468,6 +475,7 @@ fun BrowserScreen(
             holder.mainFrameError = null
             blockedOnPageCount = 0
             holder.blockedOnPageCount = 0
+            blockedPopupNotice = null
             if (BrowserBookmarkStore.normalizedKey(holder.currentPageUrl) !=
                 BrowserBookmarkStore.normalizedKey(url)
             ) {
@@ -558,6 +566,13 @@ fun BrowserScreen(
         }
     }
 
+    LaunchedEffect(blockedPopupNotice) {
+        if (blockedPopupNotice != null) {
+            kotlinx.coroutines.delay(6_000L)
+            blockedPopupNotice = null
+        }
+    }
+
     val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
     val restBottomDp = bottomPadding.calculateBottomPadding()
     val addressBottomPadding = maxOf(imeBottomDp, restBottomDp)
@@ -640,6 +655,7 @@ fun BrowserScreen(
                                     getPageUrl = { holder.currentPageUrl },
                                     isAdBlockEnabled = { holder.isAdBlockEnabled() },
                                     onAdBlocked = { holder.onAdBlocked() },
+                                    onPopupBlocked = { url, referer -> holder.onPopupBlocked(url, referer) },
                                     onPageStarted = { url -> holder.onPageStarted(url) },
                                     onPageFinished = { url, title, view -> holder.onPageFinished(url, title, view) },
                                     onMainFrameError = { error -> holder.onMainFrameError(error) },
@@ -720,6 +736,86 @@ fun BrowserScreen(
                             }
                         }
                     )
+                }
+            }
+
+            // One-tap bypass banner when AdBlock blocks a link the user actually tapped
+            androidx.compose.animation.AnimatedVisibility(
+                visible = blockedPopupNotice != null,
+                enter = fadeIn() + scaleIn(initialScale = 0.96f),
+                exit = fadeOut() + scaleOut(targetScale = 0.96f),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth()
+            ) {
+                blockedPopupNotice?.let { (popupUrl, popupReferer) ->
+                    val displayHost = remember(popupUrl) {
+                        extractHost(popupUrl) ?: popupUrl.take(40)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.inverseSurface,
+                        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        tonalElevation = 6.dp,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.testTag("browser_blocked_popup_banner")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(AppIcons.Shield),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.inversePrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = stringResource(R.string.browser_popup_blocked, displayHost),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = {
+                                    blockedPopupNotice = null
+                                    val wv = webViewRef
+                                    if (wv != null) {
+                                        if (popupReferer.startsWith("http://", ignoreCase = true) ||
+                                            popupReferer.startsWith("https://", ignoreCase = true)
+                                        ) {
+                                            wv.loadUrl(popupUrl, mapOf("Referer" to popupReferer))
+                                        } else {
+                                            wv.loadUrl(popupUrl)
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.inversePrimary
+                                ),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("browser_blocked_popup_open")
+                            ) {
+                                Text(text = stringResource(R.string.browser_popup_open_anyway))
+                            }
+                            IconButton(
+                                onClick = { blockedPopupNotice = null },
+                                modifier = Modifier.testTag("browser_blocked_popup_dismiss")
+                            ) {
+                                Icon(
+                                    painter = painterResource(AppIcons.Close),
+                                    contentDescription = stringResource(R.string.browser_popup_dismiss),
+                                    tint = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1265,6 +1361,7 @@ private fun createConfiguredWebView(
     getPageUrl: () -> String,
     isAdBlockEnabled: () -> Boolean,
     onAdBlocked: () -> Unit,
+    onPopupBlocked: (String, String) -> Unit,
     onPageStarted: (String) -> Unit,
     onPageFinished: (String, String, WebView) -> Unit,
     onMainFrameError: (BrowserPageError) -> Unit,
@@ -1364,8 +1461,17 @@ private fun createConfiguredWebView(
         )
 
         webChromeClient = object : WebChromeClient() {
+            private var injectedAtProgressUrl: String? = null
+
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 onProgressChanged(newProgress)
+                if (view != null && newProgress in 20..95) {
+                    val url = view.url.orEmpty()
+                    if (url.startsWith("http") && url != injectedAtProgressUrl) {
+                        injectedAtProgressUrl = url
+                        view.evaluateJavascript(VideoStreamExtractor.SNIFFER_JAVASCRIPT, null)
+                    }
+                }
             }
 
             override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -1400,7 +1506,10 @@ private fun createConfiguredWebView(
                     val blockedByAdBlock = isAdBlockEnabled() && !isVideoTarget &&
                         AdBlockEngine.isPopupOrAdUrl(cleaned, pageUrlAtClick)
                     if (blockedByAdBlock) {
-                        mainHandler.post { onAdBlocked() }
+                        mainHandler.post {
+                            onAdBlocked()
+                            onPopupBlocked(cleaned, pageUrlAtClick)
+                        }
                     } else {
                         mainHandler.post {
                             if (pageUrlAtClick.startsWith("http://", ignoreCase = true) ||
@@ -1549,6 +1658,9 @@ private fun createConfiguredWebView(
                 failedUrlForCurrentLoad = null
                 if (!url.isNullOrBlank()) {
                     onPageStarted(url)
+                    if (url.startsWith("http")) {
+                        view?.evaluateJavascript(VideoStreamExtractor.SNIFFER_JAVASCRIPT, null)
+                    }
                 }
                 if (view != null) {
                     onNavStateChanged(view.canGoBack(), view.canGoForward())
@@ -1699,6 +1811,7 @@ private fun createConfiguredWebView(
                     if (detected != null) {
                         if (!detected.isJunk) {
                             onRememberVideoHost(detected)
+                            cookieManager.flush()
                             mainHandler.post { onStreamDetected(detected) }
                             if (detected.isPlaylist || !detected.isSegment) {
                                 streamProber.maybeProbe(

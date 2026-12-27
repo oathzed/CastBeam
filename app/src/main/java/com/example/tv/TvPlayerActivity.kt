@@ -134,12 +134,11 @@ class TvPlayerActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(playerState.phase) {
-                    if (playerState.phase == PlaybackPhase.STOPPED || playerState.phase == PlaybackPhase.ENDED) {
-                        delay(350L)
-                        if (TvPlayerManager.state.value.phase == PlaybackPhase.STOPPED ||
-                            TvPlayerManager.state.value.phase == PlaybackPhase.ENDED
-                        ) {
+                LaunchedEffect(playerState.phase, playerState.closedByUser) {
+                    if (playerState.phase == PlaybackPhase.STOPPED && playerState.closedByUser) {
+                        delay(200L)
+                        val latest = TvPlayerManager.state.value
+                        if (latest.phase == PlaybackPhase.STOPPED && latest.closedByUser) {
                             finish()
                         }
                     }
@@ -170,7 +169,7 @@ class TvPlayerActivity : ComponentActivity() {
                         TvPlayerManager.retry()
                     },
                     onStopAndClose = {
-                        TvPlayerManager.stop()
+                        TvPlayerManager.stop(closedByUser = true)
                         finish()
                     }
                 )
@@ -213,7 +212,7 @@ class TvPlayerActivity : ComponentActivity() {
                 return true
             }
             KeyEvent.KEYCODE_MEDIA_STOP -> {
-                TvPlayerManager.stop()
+                TvPlayerManager.stop(closedByUser = true)
                 finish()
                 return true
             }
@@ -232,7 +231,7 @@ class TvPlayerActivity : ComponentActivity() {
                     osdVisibleState.value = false
                     return true
                 }
-                TvPlayerManager.stop()
+                TvPlayerManager.stop(closedByUser = true)
                 finish()
                 return true
             }
@@ -272,7 +271,18 @@ class TvPlayerActivity : ComponentActivity() {
         val url = intent?.getStringExtra(EXTRA_STREAM_URL)?.takeIf { it.isNotBlank() } ?: return
         val title = intent.getStringExtra(EXTRA_STREAM_TITLE).orEmpty()
         val startMs = intent.getLongExtra(EXTRA_START_TIME_MS, 0L)
-        TvPlayerManager.play(applicationContext, url, title, startMs)
+        val referer = intent.getStringExtra(EXTRA_HTTP_REFERER)
+        val userAgent = intent.getStringExtra(EXTRA_HTTP_USER_AGENT)
+        val cookies = intent.getStringExtra(EXTRA_HTTP_COOKIES)
+        TvPlayerManager.play(
+            context = applicationContext,
+            streamUrl = url,
+            title = title,
+            startTimeMs = startMs,
+            httpReferer = referer,
+            httpUserAgent = userAgent,
+            httpCookies = cookies
+        )
         bumpOsd()
     }
 
@@ -292,12 +302,18 @@ class TvPlayerActivity : ComponentActivity() {
         const val EXTRA_STREAM_URL = "extra_stream_url"
         const val EXTRA_STREAM_TITLE = "extra_stream_title"
         const val EXTRA_START_TIME_MS = "extra_start_time_ms"
+        const val EXTRA_HTTP_REFERER = "extra_http_referer"
+        const val EXTRA_HTTP_USER_AGENT = "extra_http_user_agent"
+        const val EXTRA_HTTP_COOKIES = "extra_http_cookies"
 
         fun createIntent(
             context: Context,
             streamUrl: String,
             title: String,
-            startTimeMs: Long = 0L
+            startTimeMs: Long = 0L,
+            httpReferer: String? = null,
+            httpUserAgent: String? = null,
+            httpCookies: String? = null
         ): Intent = Intent(context, TvPlayerActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -307,6 +323,9 @@ class TvPlayerActivity : ComponentActivity() {
             putExtra(EXTRA_STREAM_URL, streamUrl)
             putExtra(EXTRA_STREAM_TITLE, title)
             putExtra(EXTRA_START_TIME_MS, startTimeMs)
+            httpReferer?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRA_HTTP_REFERER, it) }
+            httpUserAgent?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRA_HTTP_USER_AGENT, it) }
+            httpCookies?.takeIf { it.isNotBlank() }?.let { putExtra(EXTRA_HTTP_COOKIES, it) }
         }
     }
 }
@@ -341,7 +360,7 @@ private fun TvPlayerScreen(
     // or onto Retry when an error card appears.
     LaunchedEffect(osdVisible, state.phase, showAudioDialog, showSubtitleDialog) {
         if (showAudioDialog || showSubtitleDialog) return@LaunchedEffect
-        if (state.phase == PlaybackPhase.ERROR) {
+        if (state.phase == PlaybackPhase.ERROR || state.phase == PlaybackPhase.ENDED) {
             delay(80L)
             runCatching { retryFocus.requestFocus() }
         } else if (osdVisible) {
@@ -453,9 +472,54 @@ private fun TvPlayerScreen(
             }
         }
 
+        // Ended state (keep player open with Replay / Close instead of abruptly closing)
+        if (state.phase == PlaybackPhase.ENDED && !state.closedByUser) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.94f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .widthIn(max = 460.dp)
+                    .padding(32.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = stringResource(R.string.tv_player_ended_title),
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TvFocusButton(
+                            onClick = onRetry,
+                            isPrimary = true,
+                            focusRequester = retryFocus,
+                            modifier = Modifier.testTag("tv_player_replay_button")
+                        ) {
+                            Text(stringResource(R.string.tv_player_replay))
+                        }
+                        TvFocusButton(
+                            onClick = onStopAndClose,
+                            isPrimary = false,
+                            modifier = Modifier.testTag("tv_player_ended_close_button")
+                        ) {
+                            Text(stringResource(R.string.tv_player_close))
+                        }
+                    }
+                }
+            }
+        }
+
         // Top & bottom TV OSD overlay
         AnimatedVisibility(
-            visible = osdVisible && state.phase != PlaybackPhase.ERROR,
+            visible = osdVisible && state.phase != PlaybackPhase.ERROR && state.phase != PlaybackPhase.ENDED,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()

@@ -81,12 +81,18 @@ object TvCompanionClient {
         port: Int = DEFAULT_PORT,
         streamUrl: String,
         title: String,
-        startTimeMs: Long = 0L
+        startTimeMs: Long = 0L,
+        httpReferer: String? = null,
+        httpUserAgent: String? = null,
+        httpCookies: String? = null
     ): SoapResult<Unit> {
         val payload = JSONObject()
             .put("url", streamUrl)
             .put("title", title)
             .put("startTimeMs", startTimeMs.coerceAtLeast(0L))
+        httpReferer?.takeIf { it.isNotBlank() }?.let { payload.put("referer", it) }
+        httpUserAgent?.takeIf { it.isNotBlank() }?.let { payload.put("userAgent", it) }
+        httpCookies?.takeIf { it.isNotBlank() }?.let { payload.put("cookies", it) }
         val req = Request.Builder()
             .url(buildEndpoint(ipAddress, port, "/play"))
             .post(payload.toJsonBody())

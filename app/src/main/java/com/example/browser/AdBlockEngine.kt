@@ -146,7 +146,15 @@ object AdBlockEngine {
         "propellerads.com",
         "hilltopads.com",
         "monetag.com",
-        "clickadu.com"
+        "clickadu.com",
+        "effectivegatecpm.com",
+        "highperformanceformat.com",
+        "profitableratecpm.com",
+        "onclickalgo.com",
+        "onclickmax.com",
+        "onclicksuper.com",
+        "pushame.com",
+        "pushance.com"
     )
 
     private val EXPLICIT_VIDEO_AD_PATH_REGEX = Regex(
@@ -602,6 +610,15 @@ object AdBlockEngine {
 
         // Main frame: block ONLY automatic cross-site redirects without a user gesture toward popup/ad domains
         if (!hasUserGesture && isThirdParty) {
+            val isAllowedPopup = matchesAnyHostRule(
+                map = snap.allowHosts,
+                reqHost = targetHost,
+                pageHost = pageHost,
+                isThirdParty = true,
+                resourceType = AdResourceType.OTHER,
+                matchPopupOnlyRules = true
+            )
+            if (isAllowedPopup) return false
             val isPopupTarget = matchesAnyHostRule(
                 map = snap.blockHosts,
                 reqHost = targetHost,
@@ -626,7 +643,34 @@ object AdBlockEngine {
         val isThirdParty = pageHost != null && !isSameSite(targetHost, pageHost)
 
         val snap = snapshot
-        if (matchesAnyHostRule(snap.allowHosts, targetHost, pageHost, isThirdParty, AdResourceType.OTHER)) {
+        // Honor both general host exceptions and explicit @@$popup exceptions
+        if (matchesAnyHostRule(snap.allowHosts, targetHost, pageHost, isThirdParty, AdResourceType.OTHER) ||
+            matchesAnyHostRule(
+                map = snap.allowHosts,
+                reqHost = targetHost,
+                pageHost = pageHost,
+                isThirdParty = isThirdParty,
+                resourceType = AdResourceType.OTHER,
+                matchPopupOnlyRules = true
+            ) ||
+            matchesAnyHostPattern(
+                map = snap.allowHostPatterns,
+                reqHost = targetHost,
+                lowerUrl = lowerUrl,
+                pageHost = pageHost,
+                isThirdParty = isThirdParty,
+                resourceType = AdResourceType.OTHER,
+                matchPopupOnlyRules = true
+            ) ||
+            matchesAnyBucketPattern(
+                buckets = snap.allowUrlBuckets,
+                lowerUrl = lowerUrl,
+                pageHost = pageHost,
+                isThirdParty = isThirdParty,
+                resourceType = AdResourceType.OTHER,
+                matchPopupOnlyRules = true
+            )
+        ) {
             return false
         }
         val blocked = EXPLICIT_VIDEO_AD_HOSTS.any { isHostOrParent(targetHost, it) } ||
@@ -758,20 +802,22 @@ object AdBlockEngine {
                 if (!window.__castBeamUboInstalled) {
                   window.__castBeamUboInstalled = true;
 
-                  // 1. Defuse popup & popunder window.open calls
+                  // 1. Defuse automatic (non-user-gesture) popup/popunder window.open calls.
+                  // User-initiated clicks pass through to WebChromeClient.onCreateWindow where
+                  // AdBlockEngine.isPopupOrAdUrl filters ad/popup domains while allowing real links.
                   var origOpen = window.open;
                   window.open = function(url, name, specs) {
                     try {
-                      var u = (url || '').toString().trim();
-                      if (!u || u === 'about:blank' || /^https?:\/\//i.test(u)) {
-                        var dummy = {
+                      var hasGesture = !(navigator.userActivation) || navigator.userActivation.isActive;
+                      if (!hasGesture) {
+                        var u = (url || '').toString().trim();
+                        return {
                           closed: false,
                           focus: function(){},
                           blur: function(){},
                           close: function(){ this.closed = true; },
                           location: { href: u }
                         };
-                        return dummy;
                       }
                     } catch (e) {}
                     return origOpen ? origOpen.apply(window, arguments) : null;
@@ -812,7 +858,7 @@ object AdBlockEngine {
                         if ((pos === 'fixed' || pos === 'absolute') && (isNaN(zi) ? false : zi >= 999)) {
                           var rect = el.getBoundingClientRect();
                           var coversMost = rect.width >= vw * 0.65 && rect.height >= vh * 0.45;
-                          var looksInvisible = (!isNaN(op) && op <= 0.05) || el.innerText.trim().length === 0;
+                          var looksInvisible = (!isNaN(op) && op <= 0.05) || (el.innerText.trim().length === 0 && !el.querySelector('img,picture,svg'));
                           if (coversMost && looksInvisible) {
                             el.style.setProperty('pointer-events', 'none', 'important');
                             el.style.setProperty('display', 'none', 'important');
@@ -1214,7 +1260,9 @@ object AdBlockEngine {
         val isPopupRule = (mask and OPT_POPUP) != 0
         if (matchPopupOnlyRules) {
             if ((excludedTypeMask and OPT_POPUP) != 0) return false
-            if (!isPopupRule && typeMask != 0) return false
+            // Only rules explicitly tagged $popup / $popunder should block user-clicked new tabs
+            // or cross-site redirects — never generic untyped EasyList/EasyPrivacy subresource rules.
+            if (!isPopupRule) return false
         } else {
             // Popup-only rules ($popup) MUST NOT block subresources, scripts, iframes, or videos!
             if (isPopupRule && typeMask == 0) return false

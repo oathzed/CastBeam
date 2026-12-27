@@ -157,7 +157,10 @@ object TvCompanionServer {
         context: Context,
         streamUrl: String,
         title: String,
-        startTimeMs: Long = 0L
+        startTimeMs: Long = 0L,
+        httpReferer: String? = null,
+        httpUserAgent: String? = null,
+        httpCookies: String? = null
     ): Pair<Boolean, String?> {
         val appContext = context.applicationContext
         val cleanedUrl = streamUrl.trim()
@@ -168,7 +171,10 @@ object TvCompanionServer {
             context = appContext,
             streamUrl = cleanedUrl,
             title = displayTitle,
-            startTimeMs = startTimeMs
+            startTimeMs = startTimeMs,
+            httpReferer = httpReferer,
+            httpUserAgent = httpUserAgent,
+            httpCookies = httpCookies
         )
         return try {
             appContext.startActivity(intent)
@@ -336,7 +342,18 @@ object TvCompanionServer {
                         val url = json?.optString("url").orEmpty().trim()
                         val title = json?.optString("title").orEmpty().trim()
                         val startTimeMs = json?.optLong("startTimeMs", 0L) ?: 0L
-                        val (ok, err) = openBuiltInPlayer(appContext, url, title, startTimeMs)
+                        val referer = json?.optString("referer")?.takeIf { it.isNotBlank() }
+                        val userAgent = json?.optString("userAgent")?.takeIf { it.isNotBlank() }
+                        val cookies = json?.optString("cookies")?.takeIf { it.isNotBlank() }
+                        val (ok, err) = openBuiltInPlayer(
+                            appContext,
+                            url,
+                            title,
+                            startTimeMs,
+                            referer,
+                            userAgent,
+                            cookies
+                        )
                         val body = JSONObject()
                             .put("ok", ok)
                             .put("playing", ok)
@@ -400,7 +417,7 @@ object TvCompanionServer {
                     }
 
                     "/stop" -> {
-                        TvPlayerManager.stop()
+                        TvPlayerManager.stop(closedByUser = true)
                         _status.update { it.copy(lastEvent = "Stopped playback") }
                         writeJson(out, 200, "OK", JSONObject().put("ok", true).toString())
                     }

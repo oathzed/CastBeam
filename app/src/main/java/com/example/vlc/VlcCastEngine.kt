@@ -1405,7 +1405,10 @@ class VlcCastEngine(context: Context) {
                 streamUrl = url,
                 title = title,
                 extension = normalizedExt,
-                startTimeMs = startTimeMs
+                startTimeMs = startTimeMs,
+                httpReferer = httpReferer,
+                httpUserAgent = httpUserAgent,
+                httpCookies = httpCookies
             )
             return
         }

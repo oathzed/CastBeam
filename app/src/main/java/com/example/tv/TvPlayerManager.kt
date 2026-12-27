@@ -49,7 +49,8 @@ data class TvPlayerState(
     val selectedAudioTrackId: Int = -1,
     val subtitleTracks: List<TrackOption> = emptyList(),
     val selectedSubtitleTrackId: Int = -1,
-    val decoderMode: TvDecoderMode = TvDecoderMode.HDR_DIRECT
+    val decoderMode: TvDecoderMode = TvDecoderMode.HDR_DIRECT,
+    val closedByUser: Boolean = false
 )
 
 /**
@@ -82,13 +83,43 @@ object TvPlayerManager {
     @Volatile
     private var appContextRef: Context? = null
 
+    @Volatile
+    private var lastHttpReferer: String? = null
+
+    @Volatile
+    private var lastHttpUserAgent: String? = null
+
+    @Volatile
+    private var lastHttpCookies: String? = null
+
+    @Volatile
+    private var isTransitioningMedia = false
+
+    @Volatile
+    private var mediaStartEpochMs = 0L
+
+    @Volatile
+    private var lastObservedPlayingPosMs = 0L
+
+    @Volatile
+    private var autoReconnectAttempts = 0
+
+    @Volatile
+    private var triedSoftwareFallback = false
+
+    @Volatile
+    private var userRequestedStop = false
+
     private val _state = MutableStateFlow(TvPlayerState())
     val state: StateFlow<TvPlayerState> = _state.asStateFlow()
 
     private data class PendingPlay(
         val url: String,
         val title: String,
-        val startTimeMs: Long
+        val startTimeMs: Long,
+        val httpReferer: String?,
+        val httpUserAgent: String?,
+        val httpCookies: String?
     )
 
     private val eventListener = MediaPlayer.EventListener { event ->
@@ -96,12 +127,14 @@ object TvPlayerManager {
         mainHandler.post {
             when (event.type) {
                 MediaPlayer.Event.Opening -> {
+                    isTransitioningMedia = false
                     _state.update {
                         it.copy(
                             isActive = true,
                             phase = PlaybackPhase.OPENING,
                             bufferingPercent = 0f,
-                            errorMessage = null
+                            errorMessage = null,
+                            closedByUser = false
                         )
                     }
                 }
@@ -115,12 +148,14 @@ object TvPlayerManager {
                             else -> current.phase
                         }
                         current.copy(
+                            isActive = true,
                             phase = nextPhase,
                             bufferingPercent = pct
                         )
                     }
                 }
                 MediaPlayer.Event.Playing -> {
+                    isTransitioningMedia = false
                     val resumeMs = pendingResumeMs
                     if (resumeMs > 2_000L && player.isSeekable) {
                         pendingResumeMs = 0L
@@ -136,7 +171,8 @@ object TvPlayerManager {
                             isSeekable = player.isSeekable,
                             isLive = dur == 0L && !player.isSeekable,
                             bufferingPercent = 100f,
-                            errorMessage = null
+                            errorMessage = null,
+                            closedByUser = false
                         )
                     }
                 }
@@ -144,6 +180,18 @@ object TvPlayerManager {
                     _state.update { it.copy(phase = PlaybackPhase.PAUSED) }
                 }
                 MediaPlayer.Event.Stopped -> {
+                    if (isTransitioningMedia && !userRequestedStop) {
+                        Log.d(TV_PLAYER_TAG, "Ignoring transient Stopped event while switching media")
+                        return@post
+                    }
+                    if (!userRequestedStop) {
+                        val current = _state.value
+                        val elapsedMs = System.currentTimeMillis() - mediaStartEpochMs
+                        if (current.isActive && current.url != null && autoReconnectAttempts < 2 && elapsedMs < 30_000L) {
+                            scheduleAutoReconnect(current.url, current.title, current.positionMs, current.decoderMode, "transient stop")
+                            return@post
+                        }
+                    }
                     _state.update { current ->
                         if (current.phase == PlaybackPhase.ERROR) {
                             current
@@ -151,33 +199,96 @@ object TvPlayerManager {
                             current.copy(
                                 isActive = false,
                                 phase = PlaybackPhase.STOPPED,
-                                positionMs = 0L,
-                                bufferingPercent = 0f
+                                positionMs = if (userRequestedStop) 0L else current.positionMs,
+                                bufferingPercent = 0f,
+                                closedByUser = userRequestedStop
                             )
                         }
                     }
                 }
                 MediaPlayer.Event.EndReached -> {
+                    if (isTransitioningMedia && !userRequestedStop) {
+                        Log.d(TV_PLAYER_TAG, "Ignoring transient EndReached event while switching media")
+                        return@post
+                    }
+                    val current = _state.value
+                    val posMs = maxOf(current.positionMs, lastObservedPlayingPosMs)
+                    val durMs = current.durationMs
+                    val elapsedMs = System.currentTimeMillis() - mediaStartEpochMs
+                    val endedUnexpectedlyEarly = !userRequestedStop && current.url != null && (
+                        current.isLive ||
+                            durMs == 0L ||
+                            (posMs < 20_000L && elapsedMs < 35_000L) ||
+                            (durMs > 60_000L && posMs + 15_000L < durMs)
+                        )
+                    Log.w(
+                        TV_PLAYER_TAG,
+                        "EndReached posMs=$posMs durMs=$durMs elapsedMs=$elapsedMs live=${current.isLive} early=$endedUnexpectedlyEarly retries=$autoReconnectAttempts"
+                    )
+                    if (endedUnexpectedlyEarly) {
+                        if (autoReconnectAttempts < 2) {
+                            scheduleAutoReconnect(current.url!!, current.title, posMs, current.decoderMode, "premature EOF")
+                            return@post
+                        }
+                        _state.update {
+                            it.copy(
+                                isActive = false,
+                                phase = PlaybackPhase.ERROR,
+                                bufferingPercent = 0f,
+                                errorMessage = "Stream ended early or lost connection. Tap Retry to resume.",
+                                closedByUser = false
+                            )
+                        }
+                        return@post
+                    }
                     _state.update {
                         it.copy(
                             isActive = false,
                             phase = PlaybackPhase.ENDED,
-                            bufferingPercent = 0f
+                            bufferingPercent = 0f,
+                            closedByUser = false
                         )
                     }
                 }
                 MediaPlayer.Event.EncounteredError -> {
-                    Log.w(TV_PLAYER_TAG, "LibVLC reported playback error for ${_state.value.url}")
+                    val current = _state.value
+                    Log.w(TV_PLAYER_TAG, "LibVLC reported playback error for ${current.url} mode=${current.decoderMode}")
+                    if (!userRequestedStop && current.url != null) {
+                        if (current.decoderMode == TvDecoderMode.HDR_DIRECT && !triedSoftwareFallback) {
+                            triedSoftwareFallback = true
+                            Log.i(TV_PLAYER_TAG, "Retrying playback in FFMPEG_SW mode after HW error")
+                            scheduleAutoReconnect(
+                                current.url,
+                                current.title,
+                                maxOf(current.positionMs, lastObservedPlayingPosMs),
+                                TvDecoderMode.FFMPEG_SW,
+                                "HW decoder error"
+                            )
+                            return@post
+                        }
+                        if (autoReconnectAttempts < 2) {
+                            scheduleAutoReconnect(
+                                current.url,
+                                current.title,
+                                maxOf(current.positionMs, lastObservedPlayingPosMs),
+                                current.decoderMode,
+                                "network/decoder error"
+                            )
+                            return@post
+                        }
+                    }
                     _state.update {
                         it.copy(
                             isActive = false,
                             phase = PlaybackPhase.ERROR,
-                            errorMessage = "CastBeam TV could not play this stream. Try casting again or switch to Kodi."
+                            errorMessage = "CastBeam TV could not play this stream. Try retrying or switch to Kodi.",
+                            closedByUser = false
                         )
                     }
                 }
                 MediaPlayer.Event.TimeChanged -> {
                     val pos = event.timeChanged.coerceAtLeast(0L)
+                    if (pos > lastObservedPlayingPosMs) lastObservedPlayingPosMs = pos
                     val dur = player.length.coerceAtLeast(0L)
                     _state.update {
                         it.copy(
@@ -228,7 +339,10 @@ object TvPlayerManager {
         context: Context,
         streamUrl: String,
         title: String,
-        startTimeMs: Long = 0L
+        startTimeMs: Long = 0L,
+        httpReferer: String? = null,
+        httpUserAgent: String? = null,
+        httpCookies: String? = null
     ) {
         val cleanedUrl = streamUrl.trim()
         if (cleanedUrl.isEmpty()) {
@@ -236,7 +350,8 @@ object TvPlayerManager {
                 it.copy(
                     isActive = false,
                     phase = PlaybackPhase.ERROR,
-                    errorMessage = "Empty stream URL."
+                    errorMessage = "Empty stream URL.",
+                    closedByUser = false
                 )
             }
             return
@@ -245,6 +360,15 @@ object TvPlayerManager {
         appContextRef = appContext
         val displayTitle = title.trim().ifBlank { "Cast Stream" }
         val mode = bestDecoderModeForDisplay(appContext)
+        lastHttpReferer = httpReferer?.takeIf { it.isNotBlank() }
+        lastHttpUserAgent = httpUserAgent?.takeIf { it.isNotBlank() }
+        lastHttpCookies = httpCookies?.takeIf { it.isNotBlank() }
+        userRequestedStop = false
+        autoReconnectAttempts = 0
+        triedSoftwareFallback = false
+        lastObservedPlayingPosMs = startTimeMs.coerceAtLeast(0L)
+        mediaStartEpochMs = System.currentTimeMillis()
+        isTransitioningMedia = true
 
         _state.update {
             it.copy(
@@ -262,7 +386,8 @@ object TvPlayerManager {
                 selectedAudioTrackId = -1,
                 subtitleTracks = emptyList(),
                 selectedSubtitleTrackId = -1,
-                decoderMode = mode
+                decoderMode = mode,
+                closedByUser = false
             )
         }
 
@@ -271,7 +396,14 @@ object TvPlayerManager {
         if (player != null && vlc != null) {
             mainHandler.post { startMediaInternal(vlc, player, cleanedUrl, startTimeMs, mode) }
         } else {
-            pendingPlayRequest = PendingPlay(cleanedUrl, displayTitle, startTimeMs)
+            pendingPlayRequest = PendingPlay(
+                cleanedUrl,
+                displayTitle,
+                startTimeMs,
+                lastHttpReferer,
+                lastHttpUserAgent,
+                lastHttpCookies
+            )
             ensureEngineAsync(appContext)
         }
     }
@@ -280,7 +412,37 @@ object TvPlayerManager {
         val current = _state.value
         val url = current.url ?: return
         val ctx = appContextRef ?: return
-        play(ctx, url, current.title, current.positionMs)
+        val startMs = if (current.phase == PlaybackPhase.ENDED) 0L else current.positionMs
+        play(ctx, url, current.title, startMs, lastHttpReferer, lastHttpUserAgent, lastHttpCookies)
+    }
+
+    private fun scheduleAutoReconnect(
+        url: String,
+        title: String,
+        resumeMs: Long,
+        decoderMode: TvDecoderMode,
+        reason: String
+    ) {
+        autoReconnectAttempts += 1
+        Log.i(TV_PLAYER_TAG, "Auto-reconnecting TV player (attempt $autoReconnectAttempts, mode=$decoderMode) due to $reason")
+        isTransitioningMedia = true
+        mediaStartEpochMs = System.currentTimeMillis()
+        _state.update {
+            it.copy(
+                isActive = true,
+                phase = PlaybackPhase.BUFFERING,
+                bufferingPercent = 0f,
+                decoderMode = decoderMode,
+                errorMessage = null,
+                closedByUser = false
+            )
+        }
+        mainHandler.postDelayed({
+            if (userRequestedStop) return@postDelayed
+            val vlc = libVLC ?: return@postDelayed
+            val player = mediaPlayer ?: return@postDelayed
+            startMediaInternal(vlc, player, url, resumeMs, decoderMode)
+        }, 700L)
     }
 
     fun attachLayout(layout: VLCVideoLayout) {
@@ -385,7 +547,9 @@ object TvPlayerManager {
         }
     }
 
-    fun stop() {
+    fun stop(closedByUser: Boolean = true) {
+        userRequestedStop = closedByUser
+        isTransitioningMedia = false
         pendingPlayRequest = null
         pendingResumeMs = 0L
         mainHandler.post {
@@ -397,7 +561,8 @@ object TvPlayerManager {
                     positionMs = 0L,
                     durationMs = 0L,
                     bufferingPercent = 0f,
-                    errorMessage = null
+                    errorMessage = null,
+                    closedByUser = closedByUser
                 )
             }
         }
@@ -430,10 +595,11 @@ object TvPlayerManager {
             try {
                 // LibVLC bundles FFmpeg (libavcodec, libavformat, libswscale).
                 val options = arrayListOf(
-                    "--no-drop-late-frames",
-                    "--no-skip-frames",
-                    "--network-caching=1500",
+                    "--network-caching=4000",
+                    "--live-caching=4000",
+                    "--file-caching=2000",
                     "--http-reconnect",
+                    "--clock-jitter=0",
                     "--aout=android_audiotrack",
                     "--avcodec-threads=0",
                     "--avcodec-hw=any",
@@ -457,6 +623,9 @@ object TvPlayerManager {
                     val pending = pendingPlayRequest
                     pendingPlayRequest = null
                     if (pending != null) {
+                        lastHttpReferer = pending.httpReferer
+                        lastHttpUserAgent = pending.httpUserAgent
+                        lastHttpCookies = pending.httpCookies
                         startMediaInternal(
                             vlc,
                             player,
@@ -502,16 +671,25 @@ object TvPlayerManager {
                 }
             }
             val media = Media(vlc, Uri.parse(streamUrl)).apply {
-                addOption(":network-caching=1500")
+                addOption(":network-caching=4000")
+                addOption(":live-caching=4000")
+                addOption(":file-caching=2000")
+                addOption(":adaptive-livedelay=4000")
+                addOption(":adaptive-maxbuffer=30000")
+                addOption(":adaptive-logic=nearoptimal")
                 addOption(":http-reconnect")
+                addOption(":clock-jitter=0")
                 addOption(":avcodec-threads=0")
+                lastHttpReferer?.let { addOption(":http-referrer=$it") }
+                lastHttpUserAgent?.let { addOption(":http-user-agent=$it") }
+                lastHttpCookies?.let { addOption(":http-cookies=$it") }
                 if (decoderMode == TvDecoderMode.FFMPEG_SW) {
-                    // Force LibVLC's bundled FFmpeg (avcodec) software decode so HDR streams
-                    // are tone-mapped cleanly on SDR displays or buggy HW MediaCodec drivers.
-                    setHWDecoderEnabled(false, true)
-                    addOption(":codec=avcodec,all")
+                    // Use LibVLC's bundled FFmpeg (avcodec) software decoder cleanly
+                    // so HDR streams are tone-mapped on SDR TVs without choking on frames.
+                    setHWDecoderEnabled(false, false)
                     addOption(":avcodec-hw=none")
-                    addOption(":avcodec-skiploopfilter=0")
+                    addOption(":avcodec-fast")
+                    addOption(":avcodec-skiploopfilter=1")
                 } else {
                     // MediaCodec HW pass-through on SurfaceView for zero-copy HDR10/HLG BT.2020 output.
                     setHWDecoderEnabled(true, false)
@@ -521,6 +699,8 @@ object TvPlayerManager {
                     addOption(":start-time=${startTimeMs / 1000L}")
                 }
             }
+            mediaStartEpochMs = System.currentTimeMillis()
+            isTransitioningMedia = true
             player.media = media
             media.release()
             player.play()

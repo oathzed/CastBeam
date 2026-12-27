@@ -63,7 +63,10 @@ class ExternalCastController(
         streamUrl: String,
         title: String,
         extension: String,
-        startTimeMs: Long = 0L
+        startTimeMs: Long = 0L,
+        httpReferer: String? = null,
+        httpUserAgent: String? = null,
+        httpCookies: String? = null
     ) {
         val gen = sessionGeneration.incrementAndGet()
         stopPolling()
@@ -150,7 +153,10 @@ class ExternalCastController(
                             port = renderer.port,
                             streamUrl = streamUrl,
                             title = title,
-                            startTimeMs = startTimeMs
+                            startTimeMs = startTimeMs,
+                            httpReferer = httpReferer,
+                            httpUserAgent = httpUserAgent,
+                            httpCookies = httpCookies
                         )
                     }
                 }

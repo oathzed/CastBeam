@@ -327,8 +327,8 @@ object LocalStreamProxy {
                     return
                 }
 
-                val cookie = session.cookies
-                    ?: runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
+                val liveCookie = runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
+                val cookie = mergeCookies(session.cookies, liveCookie)
                 fun buildUpstreamRequest(includeOrigin: Boolean): Request {
                     val reqBuilder = Request.Builder()
                         .url(targetUrl)
@@ -747,6 +747,27 @@ object LocalStreamProxy {
             }
         }
         throw lastError ?: IOException("Upstream request failed")
+    }
+
+    private fun mergeCookies(primary: String?, secondary: String?): String? {
+        val p = primary?.trim().orEmpty()
+        val s = secondary?.trim().orEmpty()
+        if (p.isEmpty()) return s.ifEmpty { null }
+        if (s.isEmpty()) return p
+        val merged = LinkedHashMap<String, String>()
+        fun absorb(header: String) {
+            header.split(';').forEach { part ->
+                val trimmed = part.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) {
+                    val name = trimmed.substring(0, eq).trim()
+                    merged[name] = trimmed
+                }
+            }
+        }
+        absorb(p)
+        absorb(s)
+        return merged.values.joinToString("; ").ifEmpty { null }
     }
 
     private fun writeSimpleError(out: BufferedOutputStream, code: Int, message: String) {

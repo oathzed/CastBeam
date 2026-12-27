@@ -473,7 +473,7 @@ object VideoStreamExtractor {
         val accept = headers?.entries
             ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
             ?.value.orEmpty()
-        val isGenericFetch = accept.isBlank() || accept == "*/*" || accept.contains("video/") ||
+        val isGenericFetch = accept.isBlank() || accept.contains("*/*") || accept.contains("video/") ||
             accept.contains("mpegurl", ignoreCase = true) || accept.contains("dash", ignoreCase = true)
         val pageHost = pageUrl?.let { runCatching { Uri.parse(it).host?.lowercase(Locale.US) }.getOrNull() }
         val isCrossOrigin = !pageHost.isNullOrBlank() && host != pageHost
@@ -711,19 +711,49 @@ object VideoStreamExtractor {
 
               function getPoster() {
                 try {
-                  var v = doc.querySelector('video[poster]');
-                  if (v && v.poster) return v.poster;
+                  var vids = queryAllDeep(doc, 'video[poster]');
+                  if (vids.length > 0 && vids[0].poster) return vids[0].poster;
                   var og = doc.querySelector('meta[property="og:image"]');
                   if (og && og.content) return og.content;
                 } catch (e) {}
                 return '';
               }
 
+              function queryAllDeep(root, selector) {
+                var results = [];
+                try {
+                  var list = root.querySelectorAll(selector);
+                  for (var i = 0; i < list.length; i++) results.push(list[i]);
+                  var all = root.querySelectorAll('*');
+                  for (var j = 0; j < all.length; j++) {
+                    var sr = all[j].shadowRoot;
+                    if (sr) {
+                      var sub = queryAllDeep(sr, selector);
+                      for (var k = 0; k < sub.length; k++) results.push(sub[k]);
+                    }
+                  }
+                } catch (e) {}
+                return results;
+              }
+
+              function normalizeCandidate(rawUrl) {
+                if (!rawUrl || typeof rawUrl !== 'string') return '';
+                var c = rawUrl.trim()
+                  .replace(/\\\//g, '/')
+                  .replace(/\\u0026/gi, '&')
+                  .replace(/\\u003d/gi, '=')
+                  .replace(/\\u003f/gi, '?')
+                  .replace(/&amp;/g, '&');
+                if (c.indexOf('//') === 0) {
+                  c = (win.location && win.location.protocol ? win.location.protocol : 'https:') + c;
+                }
+                return c;
+              }
+
               function report(rawUrl, mime, hint, posterOverride) {
                 try {
-                  if (!rawUrl || typeof rawUrl !== 'string') return;
-                  var cleaned = rawUrl.trim().replace(/\\\//g, '/');
-                  if (cleaned.indexOf('blob:') === 0 || cleaned.indexOf('data:') === 0) return;
+                  var cleaned = normalizeCandidate(rawUrl);
+                  if (!cleaned || cleaned.indexOf('blob:') === 0 || cleaned.indexOf('data:') === 0) return;
                   var abs = new win.URL(cleaned, win.location.href).href;
                   if (abs.indexOf('http://') === 0 || abs.indexOf('https://') === 0) {
                     window.CastBeamSniffer.onMediaUrl(
@@ -747,7 +777,7 @@ object VideoStreamExtractor {
                     report(url, 'application/vnd.apple.mpegurl', isMaster ? 'MASTER' : 'PLAYLIST', '');
                     return;
                   }
-                  if (trimmed.indexOf('<MPD') >= 0 && trimmed.length < 200000) {
+                  if (trimmed.indexOf('<MPD') >= 0 && trimmed.length < 250000) {
                     report(url, 'application/dash+xml', 'MASTER', '');
                     return;
                   }
@@ -755,11 +785,11 @@ object VideoStreamExtractor {
                     report(url, 'application/vnd.ms-sstr+xml', 'MASTER', '');
                     return;
                   }
-                  if (trimmed.length < 250000) {
-                    var rx = /https?:\\?\/\\?\/[^"'\s<>\\)]+?\.(m3u8|mpd|m3u|ism|m2ts|mp4|mkv|flv|webm)(?:\?[^"'\s<>\\)]*)?/gi;
+                  if (trimmed.length < 300000) {
+                    var rx = /(?:https?:\\?\/\\?\/|\\?\/\\?\/[a-z0-9.-]+\.[a-z]{2,}\/?)[^"'\s<>\\)\]]+?\.(m3u8|mpd|m3u|ism|m2ts|mp4|mkv|flv|webm)(?:\?[^"'\s<>\\)\]]*)?/gi;
                     var match;
                     var count = 0;
-                    while ((match = rx.exec(trimmed)) !== null && count < 10) {
+                    while ((match = rx.exec(trimmed)) !== null && count < 12) {
                       count++;
                       report(match[0], '', '', '');
                     }
@@ -767,25 +797,93 @@ object VideoStreamExtractor {
                 } catch (e) {}
               }
 
+              function decodeArrayBufferSnippet(buf) {
+                try {
+                  if (!buf || !buf.byteLength) return '';
+                  var len = Math.min(buf.byteLength, 4096);
+                  var bytes = new win.Uint8Array(buf, 0, len);
+                  if (win.TextDecoder) {
+                    return new win.TextDecoder('utf-8').decode(bytes);
+                  }
+                  var s = '';
+                  for (var i = 0; i < len; i++) s += String.fromCharCode(bytes[i]);
+                  return s;
+                } catch (e) {
+                  return '';
+                }
+              }
+
               function shouldInspectText(ct, url) {
                 var c = (ct || '').toLowerCase();
                 if (c.indexOf('mpegurl') >= 0 || c.indexOf('dash+xml') >= 0 || c.indexOf('ms-sstr') >= 0) return true;
-                if (c.indexOf('text/plain') >= 0 || c.indexOf('application/octet-stream') >= 0) return true;
-                if (c.indexOf('json') >= 0 && /(playlist|stream|load|source|manifest|api|embed|channel|live|video)/i.test(url || '')) return true;
+                if (c.indexOf('text/plain') >= 0 || c.indexOf('application/octet-stream') >= 0 || c.indexOf('binary/') >= 0) return true;
+                if (c.indexOf('json') >= 0 && /(playlist|stream|load|source|manifest|api|embed|channel|live|video|media|play|watch)/i.test(url || '')) return true;
                 if (c === '' && /(m3u8|m3u|mpd|hls|manifest|playlist|chunklist|mono|live|stream)/i.test(url || '')) return true;
                 return false;
               }
 
+              function scanPlayerApis() {
+                try {
+                  if (typeof win.jwplayer === 'function') {
+                    var jw = win.jwplayer();
+                    if (jw && typeof jw.getPlaylist === 'function') {
+                      var pl = jw.getPlaylist() || [];
+                      for (var i = 0; i < pl.length; i++) {
+                        var item = pl[i];
+                        if (!item) continue;
+                        if (item.file) report(item.file, item.type || '', 'MASTER', item.image || '');
+                        if (Array.isArray(item.sources)) {
+                          for (var s = 0; s < item.sources.length; s++) {
+                            if (item.sources[s] && item.sources[s].file) {
+                              report(item.sources[s].file, item.sources[s].type || '', '', item.image || '');
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                } catch (e) {}
+                try {
+                  if (win.videojs && typeof win.videojs.getAllPlayers === 'function') {
+                    var players = win.videojs.getAllPlayers() || [];
+                    for (var p = 0; p < players.length; p++) {
+                      var vp = players[p];
+                      if (!vp) continue;
+                      if (typeof vp.currentSrc === 'function') report(vp.currentSrc(), '', '', '');
+                      if (typeof vp.currentSources === 'function') {
+                        var srcs = vp.currentSources() || [];
+                        for (var si = 0; si < srcs.length; si++) {
+                          if (srcs[si] && srcs[si].src) report(srcs[si].src, srcs[si].type || '', '', '');
+                        }
+                      }
+                    }
+                  }
+                } catch (e) {}
+                try {
+                  var vids = queryAllDeep(doc, 'video');
+                  for (var vi = 0; vi < vids.length; vi++) {
+                    var v = vids[vi];
+                    if (v && v.player) {
+                      if (typeof v.player.currentSrc === 'function') report(v.player.currentSrc(), '', '', '');
+                      if (v.player.source) report(typeof v.player.source === 'string' ? v.player.source : '', '', '', '');
+                    }
+                    if (v && v.hls && v.hls.url) {
+                      report(v.hls.url, 'application/vnd.apple.mpegurl', 'MASTER', '');
+                    }
+                  }
+                } catch (e) {}
+              }
+
               function scanDom() {
                 try {
-                  var nodes = doc.querySelectorAll('video, source');
+                  var nodes = queryAllDeep(doc, 'video, source, [data-hls], [data-stream], [data-file], [data-m3u8], [data-mpd]');
                   for (var i = 0; i < nodes.length; i++) {
                     var el = nodes[i];
                     var mime = el.getAttribute('type') || '';
                     var poster = el.getAttribute('poster') || (el.parentElement && el.parentElement.getAttribute && el.parentElement.getAttribute('poster')) || '';
                     if (el.currentSrc) report(el.currentSrc, mime, '', poster);
                     if (el.src) report(el.src, mime, '', poster);
-                    var attrs = ['data-src', 'data-hls', 'data-stream', 'data-file', 'data-url', 'data-source'];
+                    var attrs = ['data-src', 'data-hls', 'data-stream', 'data-file', 'data-url', 'data-source', 'data-m3u8', 'data-mpd', 'data-video-src'];
                     for (var a = 0; a < attrs.length; a++) {
                       var v = el.getAttribute(attrs[a]);
                       if (v) report(v, mime, '', poster);
@@ -797,10 +895,10 @@ object VideoStreamExtractor {
               function scanScripts() {
                 try {
                   var scripts = doc.querySelectorAll('script:not([src])');
-                  var rx = /https?:\\?\/\\?\/[^"'\s<>\\)]+?\.(m3u8|mpd|m3u|ism|m2ts|mp4|mkv|flv|webm)(?:\?[^"'\s<>\\)]*)?/gi;
+                  var rx = /https?:\\?\/\\?\/[^"'\s<>\\)\]]+?\.(m3u8|mpd|m3u|ism|m2ts|mp4|mkv|flv|webm)(?:\?[^"'\s<>\\)\]]*)?/gi;
                   for (var i = 0; i < scripts.length; i++) {
                     var txt = scripts[i].textContent || '';
-                    if (txt.length > 250000) continue;
+                    if (txt.length > 300000) continue;
                     var match;
                     rx.lastIndex = 0;
                     while ((match = rx.exec(txt)) !== null) {
@@ -816,7 +914,9 @@ object VideoStreamExtractor {
                   var entries = win.performance.getEntriesByType('resource');
                   for (var i = 0; i < entries.length; i++) {
                     var name = entries[i].name;
-                    if (name && /\.(m3u8|m3u|mpd|ism|isml|m2ts|mts|mp4|mkv|webm|flv)(\?|&|$)/i.test(name)) {
+                    if (!name) continue;
+                    if (/\.(m3u8|m3u|mpd|ism|isml|m2ts|mts|mp4|mkv|webm|flv)(\?|&|$)/i.test(name) ||
+                        /(playlist|manifest|master|chunklist|get_stream|load-playlist|hls\/|dash\/)/i.test(name)) {
                       report(name, '', '', '');
                     }
                   }
@@ -825,7 +925,7 @@ object VideoStreamExtractor {
 
               function scanIframes() {
                 try {
-                  var frames = doc.querySelectorAll('iframe');
+                  var frames = queryAllDeep(doc, 'iframe');
                   for (var i = 0; i < frames.length; i++) {
                     var frame = frames[i];
                     try {
@@ -839,11 +939,44 @@ object VideoStreamExtractor {
 
               function scanAll() {
                 scanDom();
+                scanPlayerApis();
                 scanScripts();
                 scanPerformance();
                 scanIframes();
               }
               win.__castbeamScanAll = scanAll;
+
+              // Hook HTMLMediaElement.prototype.src setter & Element.setAttribute so programmatic assignments are caught
+              try {
+                if (win.HTMLMediaElement && win.Object && win.Object.getOwnPropertyDescriptor) {
+                  var srcDesc = win.Object.getOwnPropertyDescriptor(win.HTMLMediaElement.prototype, 'src');
+                  if (srcDesc && srcDesc.set) {
+                    win.Object.defineProperty(win.HTMLMediaElement.prototype, 'src', {
+                      configurable: true,
+                      enumerable: srcDesc.enumerable,
+                      get: function() { return srcDesc.get.call(this); },
+                      set: function(val) {
+                        try { if (val) report(String(val), '', '', this.getAttribute && this.getAttribute('poster') || ''); } catch (e) {}
+                        return srcDesc.set.call(this, val);
+                      }
+                    });
+                  }
+                }
+              } catch (e) {}
+              try {
+                var origSetAttr = win.Element && win.Element.prototype && win.Element.prototype.setAttribute;
+                if (origSetAttr) {
+                  win.Element.prototype.setAttribute = function(name, value) {
+                    try {
+                      if (this && (this.tagName === 'VIDEO' || this.tagName === 'SOURCE') &&
+                          name && /^(src|data-src|data-hls|data-stream|data-file|data-m3u8|data-mpd)$/i.test(name) && value) {
+                        report(String(value), '', '', '');
+                      }
+                    } catch (e) {}
+                    return origSetAttr.apply(this, arguments);
+                  };
+                }
+              } catch (e) {}
 
               // Hook fetch request + response content-type/body sniffing
               try {
@@ -871,8 +1004,8 @@ object VideoStreamExtractor {
                               report(finalUrl, ct, '', '');
                             }
                             if (shouldInspectText(ct, finalUrl) && typeof resp.clone === 'function') {
-                              resp.clone().text().then(function(t) {
-                                checkManifestText(finalUrl, ct, t);
+                              resp.clone().arrayBuffer().then(function(buf) {
+                                checkManifestText(finalUrl, ct, decodeArrayBufferSnippet(buf));
                               }).catch(function() {});
                             }
                           } catch (e) {}
@@ -884,7 +1017,7 @@ object VideoStreamExtractor {
                 }
               } catch (e) {}
 
-              // Hook XMLHttpRequest open + load response sniffing
+              // Hook XMLHttpRequest open + load response sniffing (including arraybuffer used by hls.js / dash.js!)
               try {
                 var origOpen = win.XMLHttpRequest.prototype.open;
                 win.XMLHttpRequest.prototype.open = function(method, url) {
@@ -909,9 +1042,12 @@ object VideoStreamExtractor {
                             lowerCt.indexOf('ms-sstr') >= 0) {
                           report(finalUrl, ct, '', '');
                         }
-                        if ((xhr.responseType === '' || xhr.responseType === 'text') &&
-                            shouldInspectText(ct, finalUrl)) {
-                          checkManifestText(finalUrl, ct, xhr.responseText || '');
+                        if (shouldInspectText(ct, finalUrl)) {
+                          if (xhr.responseType === '' || xhr.responseType === 'text') {
+                            checkManifestText(finalUrl, ct, xhr.responseText || '');
+                          } else if (xhr.responseType === 'arraybuffer' && xhr.response) {
+                            checkManifestText(finalUrl, ct, decodeArrayBufferSnippet(xhr.response));
+                          }
                         }
                       } catch (e) {}
                     });
@@ -920,36 +1056,45 @@ object VideoStreamExtractor {
                 };
               } catch (e) {}
 
-              // Hook media play events
+              // Hook media lifecycle events so actively playing videos always trigger deep scans
               try {
-                doc.addEventListener('play', function(ev) {
-                  var t = ev && ev.target;
-                  if (t && (t.currentSrc || t.src)) {
-                    report(t.currentSrc || t.src, '', '', t.getAttribute('poster') || '');
-                  }
-                  scanAll();
-                }, true);
+                var mediaEvents = ['play', 'playing', 'loadedmetadata', 'canplay', 'durationchange'];
+                for (var me = 0; me < mediaEvents.length; me++) {
+                  doc.addEventListener(mediaEvents[me], function(ev) {
+                    var t = ev && ev.target;
+                    if (t && (t.currentSrc || t.src)) {
+                      report(t.currentSrc || t.src, '', '', (t.getAttribute && t.getAttribute('poster')) || '');
+                    }
+                    scanAll();
+                  }, true);
+                }
               } catch (e) {}
 
               try {
-                var observer = new win.MutationObserver(function() {
-                  scanDom();
-                  scanIframes();
-                });
-                observer.observe(doc.documentElement || doc.body, {
-                  childList: true,
-                  subtree: true,
-                  attributes: true,
-                  attributeFilter: ['src', 'data-src', 'data-hls', 'data-stream', 'data-file']
-                });
+                var target = doc.documentElement || doc.body;
+                if (target) {
+                  var observer = new win.MutationObserver(function() {
+                    scanDom();
+                    scanIframes();
+                  });
+                  observer.observe(target, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['src', 'data-src', 'data-hls', 'data-stream', 'data-file', 'data-m3u8', 'data-mpd']
+                  });
+                }
               } catch (e) {}
 
               scanAll();
               var checks = 0;
               var timer = win.setInterval(function() {
                 checks++;
-                scanAll();
-                if (checks >= 10) win.clearInterval(timer);
+                var hasVideo = queryAllDeep(doc, 'video').length > 0;
+                if (hasVideo || checks <= 12) {
+                  scanAll();
+                }
+                if (checks >= 24 && !hasVideo) win.clearInterval(timer);
               }, 2500);
             } catch (e) {}
           }

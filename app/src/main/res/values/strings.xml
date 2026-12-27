@@ -297,6 +297,9 @@
     <string name="adblock_updating_lists">Updating filter lists…</string>
     <string name="adblock_setting_title">uBlock Origin Adblocker</string>
     <string name="adblock_setting_desc">Block ads, trackers, video pre-rolls, and popups seamlessly in the built-in browser</string>
+    <string name="browser_popup_blocked">Popup blocked: %1$s</string>
+    <string name="browser_popup_open_anyway">Open</string>
+    <string name="browser_popup_dismiss">Dismiss blocked popup notice</string>
 
     <!-- Android TV Companion -->
     <string name="tv_launcher_label">CastBeam TV</string>
@@ -336,6 +339,8 @@
     <string name="tv_player_audio">Audio</string>
     <string name="tv_player_subtitles">Subtitles</string>
     <string name="tv_player_retry">Retry</string>
+    <string name="tv_player_replay">Replay</string>
+    <string name="tv_player_ended_title">Playback ended</string>
     <string name="tv_player_close">Close</string>
     <string name="tv_player_error_generic">Unable to play this stream on CastBeam TV.</string>
 
