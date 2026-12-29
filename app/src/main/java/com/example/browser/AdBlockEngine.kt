@@ -158,7 +158,7 @@ object AdBlockEngine {
     )
 
     private val EXPLICIT_VIDEO_AD_PATH_REGEX = Regex(
-        """(/(ads?|adserver|vast|vpaid|ima3|preroll|pre[-_]?roll|midroll|postroll)([/?#._-]|$)|1x1\.(mp4|webm|gif))""",
+        """(/(adserver|vast|vpaid|ima3|preroll|pre[-_]?roll|midroll|postroll)([/?#._-]|$)|/ads([/?#]|$)|1x1\.(mp4|webm|gif))""",
         RegexOption.IGNORE_CASE
     )
 
@@ -465,6 +465,11 @@ object AdBlockEngine {
     fun inferResourceType(url: String, acceptHeader: String?, isMainFrame: Boolean): AdResourceType {
         if (isMainFrame) return AdResourceType.MAIN_FRAME
         val accept = acceptHeader.orEmpty().lowercase(Locale.US)
+        // Check HTML subdocuments BEFORE "xml" because iframe navigations send
+        // "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".
+        if (accept.contains("text/html") || accept.contains("application/xhtml+xml")) {
+            return AdResourceType.SUBDOCUMENT
+        }
         if (accept.contains("text/css")) return AdResourceType.STYLESHEET
         if (accept.contains("image/")) return AdResourceType.IMAGE
         if (accept.contains("video/") || accept.contains("audio/") ||
@@ -494,7 +499,7 @@ object AdBlockEngine {
                 url.contains("/ism/manifest", ignoreCase = true) ||
                 url.contains("mime=video/", ignoreCase = true) -> AdResourceType.MEDIA
             accept.contains("javascript") -> AdResourceType.SCRIPT
-            accept.contains("application/json") || accept.contains("xml") -> AdResourceType.XHR
+            accept.contains("application/json") || accept.contains("application/xml") || accept.contains("text/xml") -> AdResourceType.XHR
             else -> AdResourceType.OTHER
         }
     }
@@ -530,34 +535,37 @@ object AdBlockEngine {
 
         // Never let generic catch-all/popup/substring rules block real video/playlist/segment streams;
         // only block MEDIA if it explicitly matches an explicit ad-video host/path or an explicit $media rule.
-        val effectiveMediaCheck = if (resourceType == AdResourceType.MEDIA && !isExplicitVideoAdUrl(lowerUrl)) {
-            true
-        } else {
-            false
-        }
+        val effectiveMediaCheck = resourceType == AdResourceType.MEDIA && !isExplicitVideoAdUrl(lowerUrl)
+        // For iframe HTML subdocuments (embedded players!), only block explicit ad hosts or rules
+        // explicitly tagged $subdocument/$frame — never untyped or $xhr rules.
+        val isExplicitAdHost = EXPLICIT_VIDEO_AD_HOSTS.any { isHostOrParent(reqHost, it) }
+        val requireExplicitSubdoc = resourceType == AdResourceType.SUBDOCUMENT && !isExplicitAdHost
 
-        val blocked = matchesAnyHostRule(
-            map = snap.blockHosts,
-            reqHost = reqHost,
-            pageHost = pageHost,
-            isThirdParty = isThirdParty,
-            resourceType = resourceType,
-            requireExplicitTypeForMedia = effectiveMediaCheck
-        ) || matchesAnyHostPattern(
-            map = snap.blockHostPatterns,
-            reqHost = reqHost,
-            lowerUrl = lowerUrl,
-            pageHost = pageHost,
-            isThirdParty = isThirdParty,
-            resourceType = resourceType,
-            requireExplicitTypeForMedia = effectiveMediaCheck
-        ) || (!effectiveMediaCheck && matchesAnyBucketPattern(
-            buckets = snap.blockUrlBuckets,
-            lowerUrl = lowerUrl,
-            pageHost = pageHost,
-            isThirdParty = isThirdParty,
-            resourceType = resourceType
-        ))
+        val blocked = (resourceType == AdResourceType.SUBDOCUMENT && isExplicitAdHost && isThirdParty) ||
+            matchesAnyHostRule(
+                map = snap.blockHosts,
+                reqHost = reqHost,
+                pageHost = pageHost,
+                isThirdParty = isThirdParty,
+                resourceType = resourceType,
+                requireExplicitTypeForMedia = effectiveMediaCheck,
+                requireExplicitTypeMatch = requireExplicitSubdoc
+            ) || matchesAnyHostPattern(
+                map = snap.blockHostPatterns,
+                reqHost = reqHost,
+                lowerUrl = lowerUrl,
+                pageHost = pageHost,
+                isThirdParty = isThirdParty,
+                resourceType = resourceType,
+                requireExplicitTypeForMedia = effectiveMediaCheck,
+                requireExplicitTypeMatch = requireExplicitSubdoc
+            ) || (!effectiveMediaCheck && !requireExplicitSubdoc && matchesAnyBucketPattern(
+                buckets = snap.blockUrlBuckets,
+                lowerUrl = lowerUrl,
+                pageHost = pageHost,
+                isThirdParty = isThirdParty,
+                resourceType = resourceType
+            ))
 
         if (blocked) {
             _stats.update { it.copy(totalBlockedSession = it.totalBlockedSession + 1) }
@@ -705,19 +713,22 @@ object AdBlockEngine {
         return blocked
     }
 
-    fun emptyBlockedResponse(url: String): WebResourceResponse {
+    fun emptyBlockedResponse(
+        url: String,
+        resourceType: AdResourceType = AdResourceType.OTHER
+    ): WebResourceResponse {
         val lower = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
         return when {
-            lower.endsWith(".js") || lower.endsWith(".mjs") ->
+            resourceType == AdResourceType.SCRIPT || lower.endsWith(".js") || lower.endsWith(".mjs") ->
                 WebResourceResponse(
                     "application/javascript",
                     "utf-8",
                     200,
                     "OK",
                     mapOf("Access-Control-Allow-Origin" to "*"),
-                    ByteArrayInputStream("/* blocked by uBlock */".toByteArray(StandardCharsets.UTF_8))
+                    ByteArrayInputStream("/* blocked */".toByteArray(StandardCharsets.UTF_8))
                 )
-            lower.endsWith(".css") ->
+            resourceType == AdResourceType.STYLESHEET || lower.endsWith(".css") ->
                 WebResourceResponse(
                     "text/css",
                     "utf-8",
@@ -726,7 +737,7 @@ object AdBlockEngine {
                     mapOf("Access-Control-Allow-Origin" to "*"),
                     ByteArrayInputStream(ByteArray(0))
                 )
-            lower.endsWith(".json") ->
+            resourceType == AdResourceType.XHR || lower.endsWith(".json") ->
                 WebResourceResponse(
                     "application/json",
                     "utf-8",
@@ -735,7 +746,8 @@ object AdBlockEngine {
                     mapOf("Access-Control-Allow-Origin" to "*"),
                     ByteArrayInputStream("{}".toByteArray(StandardCharsets.UTF_8))
                 )
-            lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+            resourceType == AdResourceType.IMAGE ||
+                lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
                 lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".svg") ->
                 WebResourceResponse(
                     "image/gif",
@@ -744,6 +756,15 @@ object AdBlockEngine {
                     "OK",
                     mapOf("Access-Control-Allow-Origin" to "*"),
                     ByteArrayInputStream(TRANSPARENT_1X1_GIF)
+                )
+            resourceType == AdResourceType.SUBDOCUMENT ->
+                WebResourceResponse(
+                    "text/html",
+                    "utf-8",
+                    200,
+                    "OK",
+                    mapOf("Access-Control-Allow-Origin" to "*"),
+                    ByteArrayInputStream("<!doctype html><html><body></body></html>".toByteArray(StandardCharsets.UTF_8))
                 )
             else ->
                 WebResourceResponse(
@@ -1150,6 +1171,7 @@ object AdBlockEngine {
         isThirdParty: Boolean,
         resourceType: AdResourceType,
         requireExplicitTypeForMedia: Boolean = false,
+        requireExplicitTypeMatch: Boolean = false,
         matchPopupOnlyRules: Boolean = false
     ): Boolean {
         if (map.isEmpty()) return false
@@ -1167,6 +1189,7 @@ object AdBlockEngine {
                         isThirdParty = isThirdParty,
                         resourceType = resourceType,
                         requireExplicitTypeForMedia = requireExplicitTypeForMedia,
+                        requireExplicitTypeMatch = requireExplicitTypeMatch,
                         matchPopupOnlyRules = matchPopupOnlyRules
                     )
                 ) {

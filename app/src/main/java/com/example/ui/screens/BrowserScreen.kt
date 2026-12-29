@@ -1722,9 +1722,14 @@ private fun createConfiguredWebView(
                     return false
                 }
 
+                val navReferer = request.requestHeaders?.entries
+                    ?.firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+                    ?.value
+                    ?.takeIf { it.isNotBlank() }
+                    ?: getPageUrl()
                 if (isAdBlockEnabled() && AdBlockEngine.shouldBlockNavigation(
                         targetUrl = urlString,
-                        currentPageUrl = getPageUrl(),
+                        currentPageUrl = navReferer,
                         hasUserGesture = request.hasGesture(),
                         isForMainFrame = request.isForMainFrame
                     )
@@ -1950,9 +1955,10 @@ private fun createConfiguredWebView(
                             acceptHeader = accept,
                             isMainFrame = false
                         )
-                        if (AdBlockEngine.shouldBlock(reqUrl, getPageUrl(), resourceType)) {
+                        val contextUrl = referer?.takeIf { it.isNotBlank() } ?: getPageUrl()
+                        if (AdBlockEngine.shouldBlock(reqUrl, contextUrl, resourceType)) {
                             mainHandler.post { onAdBlocked() }
-                            return AdBlockEngine.emptyBlockedResponse(reqUrl)
+                            return AdBlockEngine.emptyBlockedResponse(reqUrl, resourceType)
                         }
                     }
 
