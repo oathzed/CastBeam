@@ -78,11 +78,35 @@ object VideoStreamExtractor {
         "omtrdc.",
         "recaptcha.",
         "hcaptcha.",
-        "challenges.cloudflare."
+        "challenges.cloudflare.",
+        "exosrv.",
+        "realsrv.",
+        "magsrv.",
+        "tsyndicate.",
+        "pemsrv.",
+        "traffichaus.",
+        "freewheel.",
+        "fwmrm.",
+        "serving-sys.",
+        "flashtalking.",
+        "teads.",
+        "lkqd.",
+        "vidible.",
+        "aniview.",
+        "primis.",
+        "connatix.",
+        "beachfront.",
+        "sizmek.",
+        "celtra.",
+        "spotx.",
+        "adcolony.",
+        "applovin.",
+        "vungle.",
+        "unityads."
     )
 
     private val JUNK_PATH_REGEX = Regex(
-        """(/(ads?|adserver|advert|banners?|vast|vpaid|ima3|preroll|pre[-_]?roll|midroll|postroll|tracking|tracker|track|analytics|telemetry|beacon|pixel|stat|stats|metrics|heartbeat|ping|collect|log|logs|cdn-cgi|favicon|captcha|recaptcha|emoji|stickers?|avatars?|icons?|logos?|loaders?|spinners?|blank|spacer|dummy|silence|silent|watermark|storyboard|sprites?|thumbnails?|thumbs?|hover[_-]?preview|preview[_-]?clip|teaser)([/?#._-]|$)|1x1\.(mp4|gif|png|webm)|no[_-]?video|placeholder\.(mp4|webm))""",
+        """(/(ads?|adserver|advert|adunit|adbreak|ad[_-]?pod|banners?|vast|vpaid|vmap|ima3?|preroll|pre[-_]?roll|midroll|postroll|commercial|bumper|sponsor|promo|clicktag|tracking|tracker|track|analytics|telemetry|beacon|pixel|stat|stats|metrics|heartbeat|ping|collect|log|logs|cdn-cgi|favicon|captcha|recaptcha|emoji|stickers?|avatars?|icons?|logos?|loaders?|spinners?|blank|spacer|dummy|silence|silent|watermark|storyboard|sprites?|thumbnails?|thumbs?|hover[_-]?(?:preview|video)|mini[_-]?preview|preview[_-]?clip|teaser|trailer[_-]?ad|video[_-]?ad)([/?#._-]|$)|1x1\.(mp4|gif|png|webm)|no[_-]?video|placeholder\.(mp4|webm))""",
         RegexOption.IGNORE_CASE
     )
 
@@ -122,7 +146,14 @@ object VideoStreamExtractor {
 
     private val PLACEHOLDER_CHARS = setOf('{', '}', '$', '*')
 
+    private val CACHE_BUST_PARAMS = setOf("_", "cb", "cachebust", "t", "ts", "rand", "r", "nocache", "vts")
+    private val QUALITY_DIR_REGEX = Regex(
+        """/(?:240|360|480|540|720|1080|1440|2160|4k)p?|/tracks-[va]\d+(?:a\d+)?|/audio|/video|/sub(?:s|titles?)?|/chunks?|/seg(?:s|ments?)?""",
+        RegexOption.IGNORE_CASE
+    )
+
     private const val MIN_REAL_VIDEO_BYTES = 60_000L
+    private const val SHORT_CLIP_MAX_SECONDS = 44
 
     fun inspect(
         rawUrl: String,
@@ -131,12 +162,16 @@ object VideoStreamExtractor {
         referer: String? = null,
         origin: String? = null,
         userAgent: String? = null,
+        frameUrl: String? = null,
         source: String = "Network",
         forcePlaylist: Boolean = false,
         forceMasterPlaylist: Boolean = false,
         forcedExtension: String? = null,
         verified: Boolean = false,
         isLive: Boolean = false,
+        isActivePlayer: Boolean = false,
+        durationSeconds: Int? = null,
+        segmentHits: Int = 0,
         resolution: String? = null,
         bandwidthKbps: Int? = null,
         variantCount: Int = 0,
@@ -161,8 +196,10 @@ object VideoStreamExtractor {
         val host = uri.host.orEmpty().lowercase(Locale.US)
         if (host.isBlank() || host == "localhost" || host == "127.0.0.1") return null
 
-        // Hard drop known analytics/ad/captcha hosts
-        if (JUNK_HOST_SUBSTRINGS.any { host.contains(it) }) {
+        // Hard drop known analytics/ad/captcha hosts and explicit video ad networks
+        if (JUNK_HOST_SUBSTRINGS.any { host.contains(it) } ||
+            AdBlockEngine.isExplicitVideoAdUrl(cleanUrl)
+        ) {
             return null
         }
 
@@ -296,6 +333,9 @@ object VideoStreamExtractor {
                 decodedUrl.contains("live=1", ignoreCase = true)
             ))
 
+        val cleanDuration = durationSeconds?.takeIf { it > 0 }
+        val isShortClip = !inferredLive && cleanDuration != null && cleanDuration in 1..SHORT_CLIP_MAX_SECONDS
+
         val score = computeScore(
             isMasterPlaylist = isMasterPlaylist,
             isPlaylist = isPlaylist,
@@ -307,6 +347,11 @@ object VideoStreamExtractor {
             isKnownVideoExt = resolvedExt in VlcCastEngine.ALL_VIDEO_EXTENSIONS,
             hasVideoMime = hasVideoMime,
             hasAuthHeaders = !referer.isNullOrBlank() || !origin.isNullOrBlank(),
+            isActivePlayer = isActivePlayer,
+            isShortClip = isShortClip,
+            isLive = inferredLive,
+            durationSeconds = cleanDuration,
+            segmentHits = segmentHits,
             resolution = inferredRes,
             contentLengthBytes = contentLengthBytes,
             urlPath = path,
@@ -325,6 +370,7 @@ object VideoStreamExtractor {
             referer = referer?.takeIf { it.isNotBlank() },
             origin = origin?.takeIf { it.isNotBlank() },
             userAgent = userAgent?.takeIf { it.isNotBlank() },
+            frameUrl = frameUrl?.takeIf { it.isNotBlank() } ?: referer?.takeIf { it.isNotBlank() },
             isPlaylist = isPlaylist,
             isMasterPlaylist = isMasterPlaylist,
             isChildVariant = isChildVariant,
@@ -332,6 +378,10 @@ object VideoStreamExtractor {
             isSegment = isSegment,
             isJunk = isJunk,
             isLive = inferredLive,
+            isShortClip = isShortClip,
+            isActivePlayer = isActivePlayer,
+            segmentHits = segmentHits,
+            durationSeconds = cleanDuration,
             verified = verified,
             resolution = inferredRes,
             bandwidthKbps = bandwidthKbps,
@@ -354,6 +404,11 @@ object VideoStreamExtractor {
         isKnownVideoExt: Boolean,
         hasVideoMime: Boolean,
         hasAuthHeaders: Boolean,
+        isActivePlayer: Boolean = false,
+        isShortClip: Boolean = false,
+        isLive: Boolean = false,
+        durationSeconds: Int? = null,
+        segmentHits: Int = 0,
         resolution: String?,
         contentLengthBytes: Long?,
         urlPath: String,
@@ -369,10 +424,23 @@ object VideoStreamExtractor {
         else if (isKnownVideoExt) score += 16
         else if (hasVideoMime) score += 10
 
+        if (isActivePlayer) score += 55
+        if (segmentHits > 0) score += (segmentHits * 12).coerceAtMost(48)
         if (verified) score += 22
         if (source == "Manifest") score += 10
         if (PLAYLIST_HINT_REGEX.containsMatchIn(urlPath)) score += 8
         if (hasAuthHeaders) score += 6
+        if (isLive) score += 12
+
+        if (durationSeconds != null) {
+            when {
+                durationSeconds >= 180 -> score += 18
+                durationSeconds >= 60 -> score += 10
+                durationSeconds in 1..SHORT_CLIP_MAX_SECONDS && !isLive -> score -= 55
+            }
+        } else if (isShortClip && !isLive) {
+            score -= 55
+        }
 
         when {
             resolution == "4K" || resolution == "2160p" -> score += 16
@@ -390,10 +458,124 @@ object VideoStreamExtractor {
             }
         }
 
-        if (isChildVariant) score -= 24
+        if (isChildVariant) score -= 28
         if (source == "Resource" && !verified) score -= 8
+        if (source == "Script" && !verified && !isActivePlayer && segmentHits == 0) score -= 18
 
-        return score.coerceIn(1, 150)
+        return score.coerceIn(1, 260)
+    }
+
+    /**
+     * Normalizes a stream URL for deduplication by removing fragment identifiers
+     * and common cache-busting query parameters while keeping auth/signature params intact.
+     */
+    fun canonicalStreamKey(rawUrl: String): String {
+        val clean = rawUrl.trim().substringBefore('#')
+        return try {
+            val uri = Uri.parse(clean)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return clean
+            val host = uri.host?.lowercase(Locale.US) ?: return clean
+            val path = uri.encodedPath.orEmpty().trimEnd('/')
+            val params = uri.queryParameterNames
+                .filter { it.lowercase(Locale.US) !in CACHE_BUST_PARAMS }
+                .sorted()
+                .mapNotNull { key ->
+                    val v = uri.getQueryParameter(key) ?: return@mapNotNull null
+                    "$key=$v"
+                }
+            if (params.isEmpty()) "$scheme://$host$path" else "$scheme://$host$path?${params.joinToString("&")}"
+        } catch (_: Exception) {
+            clean
+        }
+    }
+
+    /**
+     * Computes a "stream family" key (host + normalized base directory) so master playlists,
+     * child quality variants (720p/1080p), and live `.ts`/`.m4s` segments from the same video
+     * correlate cleanly into a single video entry.
+     */
+    fun streamFamilyKey(rawUrl: String): String {
+        return try {
+            val uri = Uri.parse(rawUrl.trim().substringBefore('#'))
+            val host = uri.host?.lowercase(Locale.US).orEmpty()
+            if (host.isBlank()) return ""
+            var dir = uri.encodedPath.orEmpty()
+            val lastSlash = dir.lastIndexOf('/')
+            if (lastSlash >= 0) {
+                dir = dir.substring(0, lastSlash)
+            }
+            dir = QUALITY_DIR_REGEX.replace(dir, "").trimEnd('/')
+            "$host$dir"
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * Returns true when [segmentFamily] matches [playlistFamily] (either exact or child directory).
+     */
+    fun isSegmentInFamily(segmentFamily: String, playlistFamily: String): Boolean {
+        if (segmentFamily.isBlank() || playlistFamily.isBlank()) return false
+        return segmentFamily == playlistFamily || segmentFamily.startsWith("$playlistFamily/")
+    }
+
+    /**
+     * Collapses duplicate quality variants / child playlists belonging to the same stream family
+     * so each distinct video on a page appears only once (represented by its best URL).
+     */
+    fun collapseStreamFamilies(streams: List<DetectedStream>): List<DetectedStream> {
+        val watchable = streams.filter { it.isWatchableCandidate && !it.isJunk }
+        val nonWatchable = streams.filter { !it.isWatchableCandidate && !it.isJunk }
+        if (watchable.size <= 1) return watchable + nonWatchable
+
+        val byBest = watchable.sortedWith(
+            compareByDescending<DetectedStream> { !it.isShortClip }
+                .thenByDescending { it.priority }
+                .thenByDescending { it.segmentHits }
+                .thenByDescending { it.isActivePlayer }
+                .thenByDescending { it.isMasterPlaylist }
+                .thenByDescending { it.verified }
+                .thenByDescending { it.detectedAtMs }
+        )
+
+        val kept = mutableListOf<DetectedStream>()
+        val keptFamilies = mutableMapOf<String, Int>()
+        for (stream in byBest) {
+            val family = streamFamilyKey(stream.url)
+            if (family.isBlank() || !stream.isPlaylist) {
+                kept.add(stream)
+                continue
+            }
+            val existingIdx = keptFamilies[family]
+            if (existingIdx == null) {
+                keptFamilies[family] = kept.size
+                kept.add(stream)
+            } else {
+                // Keep the higher-ranked stream for this playlist family, merging useful metadata
+                val existing = kept[existingIdx]
+                val merged = existing.copy(
+                    segmentHits = maxOf(existing.segmentHits, stream.segmentHits),
+                    isActivePlayer = existing.isActivePlayer || stream.isActivePlayer,
+                    durationSeconds = existing.durationSeconds ?: stream.durationSeconds,
+                    resolution = existing.resolution ?: stream.resolution,
+                    posterUrl = existing.posterUrl ?: stream.posterUrl,
+                    referer = existing.referer ?: stream.referer,
+                    origin = existing.origin ?: stream.origin,
+                    userAgent = existing.userAgent ?: stream.userAgent,
+                    frameUrl = existing.frameUrl ?: stream.frameUrl
+                )
+                kept[existingIdx] = merged
+            }
+        }
+        return kept + nonWatchable
+    }
+
+    /**
+     * Picks the single best watchable stream representing the main video on the page.
+     */
+    fun selectBestStream(streams: List<DetectedStream>): DetectedStream? {
+        return collapseStreamFamilies(streams)
+            .firstOrNull { it.isWatchableCandidate && !it.isJunk }
     }
 
     private fun inferResolutionFromUrl(url: String): String? {
@@ -504,7 +686,7 @@ object VideoStreamExtractor {
             0
         }
         val snippet = try {
-            String(bytes, start, (length - start).coerceAtMost(4096), Charsets.UTF_8).trimStart()
+            String(bytes, start, (length - start).coerceAtMost(32_768), Charsets.UTF_8).trimStart()
         } catch (_: Exception) {
             ""
         }
@@ -525,13 +707,20 @@ object VideoStreamExtractor {
                 if (bw > maxBw) maxBw = bw
             }
             val resolutionLabel = heightToLabel(maxHeight)
-            val isLive = isMaster || !snippet.contains("#EXT-X-ENDLIST", ignoreCase = true)
+            val hasEndList = snippet.contains("#EXT-X-ENDLIST", ignoreCase = true)
+            val isLive = isMaster || !hasEndList
+            val vodDurationSec = if (!isMaster && hasEndList) {
+                parseHlsTotalDurationSeconds(snippet)
+            } else {
+                null
+            }
             return MediaSignature(
                 extension = "m3u8",
                 mimeType = "application/vnd.apple.mpegurl",
                 isPlaylist = true,
                 isMasterPlaylist = isMaster,
                 isLive = isLive,
+                durationSeconds = vodDurationSec,
                 resolution = resolutionLabel,
                 bandwidthKbps = (maxBw / 1000).takeIf { it > 0 },
                 variantCount = matches.size
@@ -548,12 +737,20 @@ object VideoStreamExtractor {
                 .findAll(snippet)
                 .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
                 .maxOrNull() ?: 0
+            val dashDurationSec = if (!isLive) {
+                Regex("""mediaPresentationDuration="([^"]+)"""", RegexOption.IGNORE_CASE)
+                    .find(snippet)?.groupValues?.getOrNull(1)
+                    ?.let(::parseIso8601DurationSeconds)
+            } else {
+                null
+            }
             return MediaSignature(
                 extension = "mpd",
                 mimeType = "application/dash+xml",
                 isPlaylist = true,
                 isMasterPlaylist = true,
                 isLive = isLive,
+                durationSeconds = dashDurationSec,
                 resolution = heightToLabel(heights)
             )
         }
@@ -629,6 +826,29 @@ object VideoStreamExtractor {
         return null
     }
 
+    private fun parseHlsTotalDurationSeconds(playlist: String): Int? {
+        var total = 0.0
+        var count = 0
+        Regex("""#EXTINF:(\d+(?:\.\d+)?)""").findAll(playlist).forEach { match ->
+            val v = match.groupValues.getOrNull(1)?.toDoubleOrNull() ?: return@forEach
+            if (v > 0.0 && v < 3600.0) {
+                total += v
+                count++
+            }
+        }
+        return if (count > 0) total.toInt().takeIf { it > 0 } else null
+    }
+
+    private fun parseIso8601DurationSeconds(raw: String): Int? {
+        val m = Regex("""PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?""", RegexOption.IGNORE_CASE)
+            .find(raw.trim()) ?: return null
+        val h = m.groupValues.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+        val min = m.groupValues.getOrNull(2)?.toDoubleOrNull() ?: 0.0
+        val s = m.groupValues.getOrNull(3)?.toDoubleOrNull() ?: 0.0
+        val total = (h * 3600.0 + min * 60.0 + s).toInt()
+        return total.takeIf { it > 0 }
+    }
+
     private fun heightToLabel(height: Int): String? = when {
         height >= 2000 -> "4K"
         height >= 1400 -> "1440p"
@@ -646,6 +866,7 @@ object VideoStreamExtractor {
         val isPlaylist: Boolean,
         val isMasterPlaylist: Boolean,
         val isLive: Boolean = false,
+        val durationSeconds: Int? = null,
         val resolution: String? = null,
         val bandwidthKbps: Int? = null,
         val variantCount: Int = 0
@@ -822,20 +1043,65 @@ object VideoStreamExtractor {
                 return false;
               }
 
+              function reportActiveFrame(durationSec, width, height) {
+                try {
+                  if (window.CastBeamSniffer && window.CastBeamSniffer.onActiveVideoFrame) {
+                    window.CastBeamSniffer.onActiveVideoFrame(
+                      win.location.href || '',
+                      durationSec || 0,
+                      width || 0,
+                      height || 0
+                    );
+                  }
+                } catch (e) {}
+              }
+
+              function isVisibleLargeVideo(el) {
+                try {
+                  if (!el || el.tagName !== 'VIDEO') return false;
+                  var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                  if (rect && (rect.width >= 160 && rect.height >= 90)) return true;
+                  if (el.videoWidth >= 240 && el.videoHeight >= 135) return true;
+                  return false;
+                } catch (e) {
+                  return false;
+                }
+              }
+
+              function readDurationSec(el) {
+                try {
+                  var d = el && el.duration;
+                  if (typeof d === 'number' && isFinite(d) && d > 0) return Math.round(d);
+                } catch (e) {}
+                return 0;
+              }
+
+              function makeActiveHint(baseHint, durSec, isActive) {
+                var parts = [];
+                if (baseHint) parts.push(baseHint);
+                if (isActive) parts.push('ACTIVE');
+                if (durSec > 0) parts.push('DUR=' + durSec);
+                return parts.join('|');
+              }
+
               function scanPlayerApis() {
                 try {
                   if (typeof win.jwplayer === 'function') {
                     var jw = win.jwplayer();
                     if (jw && typeof jw.getPlaylist === 'function') {
+                      var jwState = (typeof jw.getState === 'function') ? String(jw.getState() || '').toLowerCase() : '';
+                      var jwActive = jwState === 'playing' || jwState === 'buffering';
+                      var jwDur = (typeof jw.getDuration === 'function' && isFinite(jw.getDuration()) && jw.getDuration() > 0) ? Math.round(jw.getDuration()) : 0;
                       var pl = jw.getPlaylist() || [];
                       for (var i = 0; i < pl.length; i++) {
                         var item = pl[i];
                         if (!item) continue;
-                        if (item.file) report(item.file, item.type || '', 'MASTER', item.image || '');
+                        var hint = makeActiveHint('MASTER', jwDur, jwActive);
+                        if (item.file) report(item.file, item.type || '', hint, item.image || '');
                         if (Array.isArray(item.sources)) {
                           for (var s = 0; s < item.sources.length; s++) {
                             if (item.sources[s] && item.sources[s].file) {
-                              report(item.sources[s].file, item.sources[s].type || '', '', item.image || '');
+                              report(item.sources[s].file, item.sources[s].type || '', makeActiveHint('', jwDur, jwActive), item.image || '');
                             }
                           }
                         }
@@ -849,11 +1115,14 @@ object VideoStreamExtractor {
                     for (var p = 0; p < players.length; p++) {
                       var vp = players[p];
                       if (!vp) continue;
-                      if (typeof vp.currentSrc === 'function') report(vp.currentSrc(), '', '', '');
+                      var vpActive = (typeof vp.paused === 'function' && !vp.paused()) || false;
+                      var vpDur = (typeof vp.duration === 'function' && isFinite(vp.duration()) && vp.duration() > 0) ? Math.round(vp.duration()) : 0;
+                      var vpHint = makeActiveHint('', vpDur, vpActive);
+                      if (typeof vp.currentSrc === 'function') report(vp.currentSrc(), '', vpHint, '');
                       if (typeof vp.currentSources === 'function') {
                         var srcs = vp.currentSources() || [];
                         for (var si = 0; si < srcs.length; si++) {
-                          if (srcs[si] && srcs[si].src) report(srcs[si].src, srcs[si].type || '', '', '');
+                          if (srcs[si] && srcs[si].src) report(srcs[si].src, srcs[si].type || '', vpHint, '');
                         }
                       }
                     }
@@ -863,12 +1132,18 @@ object VideoStreamExtractor {
                   var vids = queryAllDeep(doc, 'video');
                   for (var vi = 0; vi < vids.length; vi++) {
                     var v = vids[vi];
+                    var vDur = readDurationSec(v);
+                    var vActive = isVisibleLargeVideo(v) && (!v.paused || v.currentTime > 0 || v.readyState >= 2) && !v.ended;
+                    if (vActive) {
+                      reportActiveFrame(vDur, v.videoWidth || 0, v.videoHeight || 0);
+                    }
+                    var vHint = makeActiveHint('', vDur, vActive);
                     if (v && v.player) {
-                      if (typeof v.player.currentSrc === 'function') report(v.player.currentSrc(), '', '', '');
-                      if (v.player.source) report(typeof v.player.source === 'string' ? v.player.source : '', '', '', '');
+                      if (typeof v.player.currentSrc === 'function') report(v.player.currentSrc(), '', vHint, '');
+                      if (v.player.source) report(typeof v.player.source === 'string' ? v.player.source : '', '', vHint, '');
                     }
                     if (v && v.hls && v.hls.url) {
-                      report(v.hls.url, 'application/vnd.apple.mpegurl', 'MASTER', '');
+                      report(v.hls.url, 'application/vnd.apple.mpegurl', makeActiveHint('MASTER', vDur, vActive), '');
                     }
                   }
                 } catch (e) {}
@@ -881,12 +1156,19 @@ object VideoStreamExtractor {
                     var el = nodes[i];
                     var mime = el.getAttribute('type') || '';
                     var poster = el.getAttribute('poster') || (el.parentElement && el.parentElement.getAttribute && el.parentElement.getAttribute('poster')) || '';
-                    if (el.currentSrc) report(el.currentSrc, mime, '', poster);
-                    if (el.src) report(el.src, mime, '', poster);
+                    var isVid = el.tagName === 'VIDEO';
+                    var durSec = isVid ? readDurationSec(el) : 0;
+                    var isActive = isVid && isVisibleLargeVideo(el) && (!el.paused || el.currentTime > 0 || el.readyState >= 2) && !el.ended;
+                    var hint = makeActiveHint('', durSec, isActive);
+                    if (isActive) {
+                      reportActiveFrame(durSec, el.videoWidth || 0, el.videoHeight || 0);
+                    }
+                    if (el.currentSrc) report(el.currentSrc, mime, hint, poster);
+                    if (el.src) report(el.src, mime, hint, poster);
                     var attrs = ['data-src', 'data-hls', 'data-stream', 'data-file', 'data-url', 'data-source', 'data-m3u8', 'data-mpd', 'data-video-src'];
                     for (var a = 0; a < attrs.length; a++) {
                       var v = el.getAttribute(attrs[a]);
-                      if (v) report(v, mime, '', poster);
+                      if (v) report(v, mime, hint, poster);
                     }
                   }
                 } catch (e) {}
@@ -902,7 +1184,7 @@ object VideoStreamExtractor {
                     var match;
                     rx.lastIndex = 0;
                     while ((match = rx.exec(txt)) !== null) {
-                      report(match[0], '', '', '');
+                      report(match[0], '', 'SCRIPT', '');
                     }
                   }
                 } catch (e) {}

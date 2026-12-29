@@ -15,6 +15,7 @@ import com.example.browser.BrowserTabStore
 import com.example.browser.DetectedStream
 import com.example.browser.LocalStreamProxy
 import com.example.browser.StreamResolver
+import com.example.browser.VideoStreamExtractor
 import com.example.cast.GoogleCastV2Controller
 import com.example.cast.KodiJsonRpcController
 import com.example.cast.SoapResult
@@ -478,6 +479,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closeBrowserTab(tabId: String) {
+        segmentHitsByTab.remove(tabId)
+        activeFrameByTab.remove(tabId)
         var snapshotTabs: List<BrowserTabState> = emptyList()
         var snapshotActiveId: String? = null
         _uiState.update { state ->
@@ -505,6 +508,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closeAllBrowserTabs() {
+        segmentHitsByTab.clear()
+        activeFrameByTab.clear()
         _uiState.update { state ->
             state.copy(
                 browserTabs = emptyList(),
@@ -599,16 +604,158 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
         knownStreamHeaders[resolvedUrl] = entry.copy(url = resolvedUrl)
     }
 
+    private data class ActiveFrameInfo(
+        val frameUrl: String,
+        val durationSeconds: Int,
+        val width: Int,
+        val height: Int
+    )
+
+    private val segmentHitsByTab = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, Int>>()
+    private val activeFrameByTab = java.util.concurrent.ConcurrentHashMap<String, ActiveFrameInfo>()
+
+    fun onBrowserSegmentActivity(segmentUrl: String, tabId: String = _uiState.value.activeBrowserTabId) {
+        val targetTabId = tabId.ifBlank { _uiState.value.activeBrowserTabId }
+        val segFamily = VideoStreamExtractor.streamFamilyKey(segmentUrl)
+        if (segFamily.isBlank()) return
+        val tabHits = segmentHitsByTab.getOrPut(targetTabId) { java.util.concurrent.ConcurrentHashMap() }
+        val nextCount = (tabHits[segFamily] ?: 0) + 1
+        tabHits[segFamily] = nextCount.coerceAtMost(20)
+        // Re-rank existing streams for this tab immediately so the actively playing playlist jumps to #1
+        _uiState.update { state ->
+            val currentList = state.browserStreamsByTab[targetTabId] ?: return@update state
+            if (currentList.isEmpty()) return@update state
+            val ranked = rescoreAndCollapseBrowserStreams(targetTabId, currentList)
+            val nextMap = state.browserStreamsByTab + (targetTabId to ranked)
+            state.copy(
+                browserStreamsByTab = nextMap,
+                browserStreams = if (targetTabId == state.activeBrowserTabId) ranked else state.browserStreams
+            )
+        }
+    }
+
+    fun onBrowserActiveVideoFrame(
+        frameUrl: String,
+        durationSeconds: Int,
+        width: Int,
+        height: Int,
+        tabId: String = _uiState.value.activeBrowserTabId
+    ) {
+        val targetTabId = tabId.ifBlank { _uiState.value.activeBrowserTabId }
+        if (frameUrl.isBlank()) return
+        val existing = activeFrameByTab[targetTabId]
+        val cleanDur = if (durationSeconds > 0) durationSeconds else (existing?.durationSeconds ?: 0)
+        val info = ActiveFrameInfo(
+            frameUrl = frameUrl.trimEnd('/'),
+            durationSeconds = cleanDur,
+            width = maxOf(width, existing?.width ?: 0),
+            height = maxOf(height, existing?.height ?: 0)
+        )
+        if (existing == info) return
+        activeFrameByTab[targetTabId] = info
+        _uiState.update { state ->
+            val currentList = state.browserStreamsByTab[targetTabId] ?: return@update state
+            if (currentList.isEmpty()) return@update state
+            val ranked = rescoreAndCollapseBrowserStreams(targetTabId, currentList)
+            val nextMap = state.browserStreamsByTab + (targetTabId to ranked)
+            state.copy(
+                browserStreamsByTab = nextMap,
+                browserStreams = if (targetTabId == state.activeBrowserTabId) ranked else state.browserStreams
+            )
+        }
+    }
+
+    private fun rescoreAndCollapseBrowserStreams(
+        tabId: String,
+        rawList: List<DetectedStream>
+    ): List<DetectedStream> {
+        val tabHits = segmentHitsByTab[tabId]
+        val activeFrame = activeFrameByTab[tabId]
+        val rescored = rawList.filterNot { it.isJunk }.map { stream ->
+            val family = VideoStreamExtractor.streamFamilyKey(stream.url)
+            var hits = stream.segmentHits
+            if (tabHits != null && family.isNotBlank() && stream.isPlaylist) {
+                var matched = 0
+                for ((segFam, count) in tabHits) {
+                    if (VideoStreamExtractor.isSegmentInFamily(segFam, family)) {
+                        matched += count
+                    }
+                }
+                if (matched > hits) hits = matched.coerceAtMost(20)
+            }
+
+            val normalizedFrame = stream.frameUrl?.trimEnd('/') ?: stream.referer?.trimEnd('/')
+            val frameMatchesActive = activeFrame != null && !normalizedFrame.isNullOrBlank() &&
+                normalizedFrame.equals(activeFrame.frameUrl, ignoreCase = true)
+            val effectiveDuration = stream.durationSeconds
+                ?: if (frameMatchesActive && activeFrame != null && activeFrame.durationSeconds > 0 && !stream.isLive) {
+                    activeFrame.durationSeconds
+                } else {
+                    null
+                }
+            val effectiveActive = stream.isActivePlayer || (frameMatchesActive && stream.isPlaylist && !stream.isChildVariant)
+            val effectiveShort = !stream.isLive && effectiveDuration != null && effectiveDuration in 1..44
+            val path = runCatching { android.net.Uri.parse(stream.url).encodedPath.orEmpty().lowercase() }.getOrDefault("")
+            val score = VideoStreamExtractor.computeScore(
+                isMasterPlaylist = stream.isMasterPlaylist,
+                isPlaylist = stream.isPlaylist,
+                isChildVariant = stream.isChildVariant,
+                isAudioOrSubOnly = stream.isAudioOrSubOnly,
+                isSegment = stream.isSegment,
+                isJunk = stream.isJunk,
+                verified = stream.verified,
+                isKnownVideoExt = stream.extension in com.example.vlc.VlcCastEngine.ALL_VIDEO_EXTENSIONS,
+                hasVideoMime = !stream.mimeType.isNullOrBlank(),
+                hasAuthHeaders = !stream.referer.isNullOrBlank() || !stream.origin.isNullOrBlank(),
+                isActivePlayer = effectiveActive,
+                isShortClip = effectiveShort,
+                isLive = stream.isLive,
+                durationSeconds = effectiveDuration,
+                segmentHits = hits,
+                resolution = stream.resolution,
+                contentLengthBytes = stream.contentLengthBytes,
+                urlPath = path,
+                source = stream.source
+            )
+            stream.copy(
+                segmentHits = hits,
+                durationSeconds = effectiveDuration,
+                isActivePlayer = effectiveActive,
+                isShortClip = effectiveShort,
+                priority = score
+            )
+        }
+
+        val collapsed = VideoStreamExtractor.collapseStreamFamilies(rescored)
+        return collapsed
+            .sortedWith(
+                compareByDescending<DetectedStream> { it.isWatchableCandidate }
+                    .thenByDescending { !it.isShortClip }
+                    .thenByDescending { it.priority }
+                    .thenByDescending { it.segmentHits }
+                    .thenByDescending { it.isActivePlayer }
+                    .thenByDescending { it.verified }
+                    .thenByDescending { it.detectedAtMs }
+            )
+            .take(60)
+    }
+
     fun onBrowserStreamDetected(stream: DetectedStream, tabId: String = _uiState.value.activeBrowserTabId) {
         if (!stream.isJunk) {
             val cookies = runCatching { CookieManager.getInstance().getCookie(stream.url) }.getOrNull()
             rememberStreamHeaders(stream, cookies)
         }
+        if (stream.isSegment && !stream.isJunk) {
+            onBrowserSegmentActivity(stream.url, tabId)
+        }
         _uiState.update { state ->
             val targetTabId = tabId.ifBlank { state.activeBrowserTabId }
             val currentList = state.browserStreamsByTab[targetTabId].orEmpty()
             val updated = currentList.toMutableList()
-            val existingIndex = updated.indexOfFirst { it.url == stream.url }
+            val canonicalNew = VideoStreamExtractor.canonicalStreamKey(stream.url)
+            val existingIndex = updated.indexOfFirst {
+                it.url == stream.url || VideoStreamExtractor.canonicalStreamKey(it.url) == canonicalNew
+            }
             if (stream.isJunk) {
                 if (existingIndex >= 0) {
                     updated.removeAt(existingIndex)
@@ -628,10 +775,15 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                     referer = primary.referer ?: secondary.referer,
                     origin = primary.origin ?: secondary.origin,
                     userAgent = primary.userAgent ?: secondary.userAgent,
+                    frameUrl = primary.frameUrl ?: secondary.frameUrl,
                     mimeType = primary.mimeType ?: secondary.mimeType,
                     isMasterPlaylist = primary.isMasterPlaylist || secondary.isMasterPlaylist,
                     isChildVariant = if (primary.isMasterPlaylist || secondary.isMasterPlaylist) false else primary.isChildVariant && secondary.isChildVariant,
                     isLive = primary.isLive || secondary.isLive,
+                    isActivePlayer = primary.isActivePlayer || secondary.isActivePlayer,
+                    segmentHits = maxOf(primary.segmentHits, secondary.segmentHits),
+                    durationSeconds = primary.durationSeconds ?: secondary.durationSeconds,
+                    isShortClip = if (primary.isLive || secondary.isLive) false else (primary.isShortClip && secondary.isShortClip),
                     verified = primary.verified || secondary.verified,
                     resolution = primary.resolution ?: secondary.resolution,
                     bandwidthKbps = listOfNotNull(primary.bandwidthKbps, secondary.bandwidthKbps).maxOrNull(),
@@ -643,15 +795,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
             } else {
                 updated.add(stream)
             }
-            val sorted = updated
-                .filterNot { it.isJunk }
-                .sortedWith(
-                    compareByDescending<DetectedStream> { it.isWatchableCandidate }
-                        .thenByDescending { it.priority }
-                        .thenByDescending { it.verified }
-                        .thenByDescending { it.detectedAtMs }
-                )
-                .take(60)
+            val sorted = rescoreAndCollapseBrowserStreams(targetTabId, updated)
             val nextMap = state.browserStreamsByTab + (targetTabId to sorted)
             state.copy(
                 browserStreamsByTab = nextMap,
@@ -661,8 +805,10 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun clearBrowserStreams(tabId: String = _uiState.value.activeBrowserTabId) {
+        val targetTabId = tabId.ifBlank { _uiState.value.activeBrowserTabId }
+        segmentHitsByTab.remove(targetTabId)
+        activeFrameByTab.remove(targetTabId)
         _uiState.update { state ->
-            val targetTabId = tabId.ifBlank { state.activeBrowserTabId }
             val nextMap = state.browserStreamsByTab - targetTabId
             state.copy(
                 browserStreamsByTab = nextMap,

@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.browser.DetectedStream
 import com.example.browser.StreamThumbnailLoader
+import com.example.browser.VideoStreamExtractor
 import com.example.ui.formatFileSize
 import java.util.Locale
 import androidx.compose.ui.res.painterResource
@@ -73,11 +74,11 @@ fun DetectedStreamsSheet(
     onCopy: (DetectedStream) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var showExtras by remember { mutableStateOf(false) }
+    var showAlternatives by remember { mutableStateOf(false) }
 
-    // Permanently exclude known ads, pixels, and tiny stub files
+    // Permanently exclude known ads, pixels, tiny stub files, and duplicate quality variants
     val cleanStreams = remember(streams) {
-        streams.filterNot { it.isJunk }
+        VideoStreamExtractor.collapseStreamFamilies(streams.filterNot { it.isJunk })
     }
     val watchableStreams = remember(cleanStreams) {
         cleanStreams.filter { it.isWatchableCandidate }
@@ -91,7 +92,7 @@ fun DetectedStreamsSheet(
         if (watchableStreams.size > 1) watchableStreams.drop(1) else emptyList()
     }
     val showFallbackExtras = watchableStreams.isEmpty() && extraStreams.isNotEmpty()
-    val visibleExtras = if (showExtras || showFallbackExtras) extraStreams else emptyList()
+    val altCount = otherWatchable.size + extraStreams.size
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -183,13 +184,28 @@ fun DetectedStreamsSheet(
                         }
                     }
 
-                    if (otherWatchable.isNotEmpty()) {
+                    if (altCount > 0 && !showFallbackExtras) {
+                        item(key = "alternatives_toggle") {
+                            FilterChip(
+                                selected = showAlternatives,
+                                onClick = { showAlternatives = !showAlternatives },
+                                label = {
+                                    Text(stringResource(R.string.browser_show_alternatives, altCount))
+                                },
+                                modifier = Modifier
+                                    .padding(top = 4.dp)
+                                    .testTag("browser_toggle_alternatives_chip")
+                            )
+                        }
+                    }
+
+                    if (showAlternatives && otherWatchable.isNotEmpty()) {
                         item(key = "others_header") {
                             Text(
                                 text = stringResource(R.string.browser_other_streams),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 6.dp)
+                                modifier = Modifier.padding(top = 4.dp)
                             )
                         }
 
@@ -202,23 +218,8 @@ fun DetectedStreamsSheet(
                         }
                     }
 
-                    if (extraStreams.isNotEmpty() && !showFallbackExtras) {
-                        item(key = "extras_toggle") {
-                            FilterChip(
-                                selected = showExtras,
-                                onClick = { showExtras = !showExtras },
-                                label = {
-                                    Text(stringResource(R.string.browser_show_extras, extraStreams.size))
-                                },
-                                modifier = Modifier
-                                    .padding(top = 4.dp)
-                                    .testTag("browser_toggle_segments_chip")
-                            )
-                        }
-                    }
-
-                    if (visibleExtras.isNotEmpty()) {
-                        items(items = visibleExtras, key = { "extra_${it.url}" }) { stream ->
+                    if ((showAlternatives || showFallbackExtras) && extraStreams.isNotEmpty()) {
+                        items(items = extraStreams, key = { "extra_${it.url}" }) { stream ->
                             DetectedStreamCard(
                                 stream = stream,
                                 onCast = { onCast(stream) },
@@ -280,6 +281,13 @@ private fun SuggestedStreamCard(
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary
                         )
+                        if (stream.isActivePlayer || stream.segmentHits > 0) {
+                            StreamBadgeChip(
+                                label = stringResource(R.string.browser_badge_playing),
+                                containerColor = MaterialTheme.colorScheme.tertiary,
+                                contentColor = MaterialTheme.colorScheme.onTertiary
+                            )
+                        }
                         StreamBadgeChip(
                             label = stream.extension.uppercase(Locale.US),
                             containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -297,6 +305,13 @@ private fun SuggestedStreamCard(
                                 label = stream.resolution,
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                        formatDurationBadge(stream.durationSeconds)?.let { durLabel ->
+                            StreamBadgeChip(
+                                label = durLabel,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                contentColor = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
@@ -630,5 +645,18 @@ private fun StreamBadgeChip(
             maxLines = 1,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
+    }
+}
+
+private fun formatDurationBadge(seconds: Int?): String? {
+    val total = seconds ?: return null
+    if (total <= 0) return null
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) {
+        String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(Locale.US, "%d:%02d", m, s)
     }
 }

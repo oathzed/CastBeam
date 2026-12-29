@@ -478,6 +478,8 @@ private fun CastBeamApp(viewModel: CastBeamViewModel) {
                                     onUrlCommitted = viewModel::onBrowserUrlCommitted,
                                     onTitleChanged = viewModel::onBrowserTitleChanged,
                                     onStreamDetected = viewModel::onBrowserStreamDetected,
+                                    onSegmentActivity = viewModel::onBrowserSegmentActivity,
+                                    onActiveVideoFrame = viewModel::onBrowserActiveVideoFrame,
                                     onClearStreams = viewModel::clearBrowserStreams,
                                     onSetTabsSwitcherVisible = viewModel::setBrowserTabsSheetVisible,
                                     onCreateNewTab = { viewModel.createNewBrowserTab() },

@@ -101,6 +101,7 @@ class NetworkStreamProber(
             client.newCall(builder.get().build()).execute().use { response ->
                 if (!response.isSuccessful && response.code != 206) return
                 val finalUrl = response.request.url.toString()
+                if (AdBlockEngine.isExplicitVideoAdUrl(finalUrl)) return
                 val contentType = response.header("Content-Type")
                     ?.substringBefore(';')
                     ?.trim()
@@ -121,9 +122,16 @@ class NetworkStreamProber(
                     contentType.startsWith("text/plain") ||
                     finalUrl.contains("load-playlist", ignoreCase = true) ||
                     finalUrl.contains("/playlist/", ignoreCase = true)
+                val isManifestCandidate = contentType.contains("mpegurl") ||
+                    contentType.contains("dash+xml") ||
+                    contentType.contains("ms-sstr") ||
+                    finalUrl.contains(".m3u8", ignoreCase = true) ||
+                    finalUrl.contains(".mpd", ignoreCase = true) ||
+                    finalUrl.contains(".m3u", ignoreCase = true)
 
                 val maxPeek = when {
                     isJsonOrWrapper -> 65_536
+                    isManifestCandidate -> 32_768
                     isTextStatic -> 1_024
                     else -> 4_096
                 }
@@ -138,12 +146,14 @@ class NetworkStreamProber(
                         referer = referer,
                         origin = effectiveOrigin,
                         userAgent = userAgent,
+                        frameUrl = referer,
                         source = if (sig.isPlaylist) "Manifest" else "Probe",
                         forcePlaylist = sig.isPlaylist,
                         forceMasterPlaylist = sig.isMasterPlaylist,
                         forcedExtension = sig.extension,
                         verified = true,
                         isLive = sig.isLive,
+                        durationSeconds = sig.durationSeconds,
                         resolution = sig.resolution,
                         bandwidthKbps = sig.bandwidthKbps,
                         variantCount = sig.variantCount,
@@ -166,6 +176,7 @@ class NetworkStreamProber(
                             referer = referer ?: finalUrl,
                             origin = effectiveOrigin,
                             userAgent = userAgent,
+                            frameUrl = referer ?: finalUrl,
                             source = "Resolved",
                             verified = false
                         )

@@ -173,6 +173,8 @@ class BrowserWebViewHolder {
     var onTitleChanged: (String) -> Unit = {}
     var onNavStateChanged: (Boolean, Boolean) -> Unit = { _, _ -> }
     var onStreamDetected: (DetectedStream) -> Unit = {}
+    var onSegmentActivity: (String) -> Unit = {}
+    var onActiveVideoFrame: (frameUrl: String, durationSeconds: Int, width: Int, height: Int) -> Unit = { _, _, _, _ -> }
 
     fun resetStateOnly() {
         lastLoadedUrl = ""
@@ -263,6 +265,8 @@ fun BrowserScreen(
     onUrlCommitted: (String) -> Unit,
     onTitleChanged: (String) -> Unit = {},
     onStreamDetected: (DetectedStream, String) -> Unit,
+    onSegmentActivity: (String, String) -> Unit = { _, _ -> },
+    onActiveVideoFrame: (String, Int, Int, Int, String) -> Unit = { _, _, _, _, _ -> },
     onClearStreams: (String) -> Unit,
     onSetTabsSwitcherVisible: (Boolean) -> Unit = {},
     onCreateNewTab: () -> Unit = {},
@@ -539,6 +543,10 @@ fun BrowserScreen(
             holder.canGoForward = forward
         }
         holder.onStreamDetected = { stream -> onStreamDetected(stream, effectiveTabId) }
+        holder.onSegmentActivity = { segUrl -> onSegmentActivity(segUrl, effectiveTabId) }
+        holder.onActiveVideoFrame = { frameUrl, durSec, width, height ->
+            onActiveVideoFrame(frameUrl, durSec, width, height, effectiveTabId)
+        }
     }
 
     // Load initial URL only if this holder has not already loaded it (prevents reloads on tab return)
@@ -662,7 +670,11 @@ fun BrowserScreen(
                                     onProgressChanged = { progress -> holder.onProgressChanged(progress) },
                                     onTitleChanged = { title -> holder.onTitleChanged(title) },
                                     onNavStateChanged = { back, forward -> holder.onNavStateChanged(back, forward) },
-                                    onStreamDetected = { stream -> holder.onStreamDetected(stream) }
+                                    onStreamDetected = { stream -> holder.onStreamDetected(stream) },
+                                    onSegmentActivity = { segUrl -> holder.onSegmentActivity(segUrl) },
+                                    onActiveVideoFrame = { frameUrl, durSec, width, height ->
+                                        holder.onActiveVideoFrame(frameUrl, durSec, width, height)
+                                    }
                                 ).also { wv ->
                                     holder.webView = wv
                                     webViewRef = wv
@@ -842,7 +854,9 @@ fun BrowserScreen(
                     },
                     text = {
                         Text(
-                            text = stringResource(R.string.browser_streams_found, badgeCount)
+                            text = stringResource(
+                                if (badgeCount > 0) R.string.browser_video_ready else R.string.browser_video_waiting
+                            )
                         )
                     },
                     containerColor = if (badgeCount > 0) {
@@ -1368,7 +1382,9 @@ private fun createConfiguredWebView(
     onProgressChanged: (Int) -> Unit,
     onTitleChanged: (String) -> Unit,
     onNavStateChanged: (Boolean, Boolean) -> Unit,
-    onStreamDetected: (DetectedStream) -> Unit
+    onStreamDetected: (DetectedStream) -> Unit,
+    onSegmentActivity: (String) -> Unit,
+    onActiveVideoFrame: (frameUrl: String, durationSeconds: Int, width: Int, height: Int) -> Unit
 ): WebView {
     return WebView(context).apply {
         setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -1408,12 +1424,27 @@ private fun createConfiguredWebView(
                     poster: String?
                 ) {
                     if (url.isNullOrBlank()) return
+                    if (AdBlockEngine.isExplicitVideoAdUrl(url)) return
                     val referer = frameUrl?.takeIf { it.isNotBlank() }
                         ?: getPageUrl().takeIf { it.isNotBlank() }
-                    val isMaster = hint.equals("MASTER", ignoreCase = true)
-                    val isPlaylist = isMaster || hint.equals("PLAYLIST", ignoreCase = true)
+                    val tokens = hint.orEmpty().split('|').map { it.trim() }.filter { it.isNotBlank() }
+                    val isMaster = tokens.any { it.equals("MASTER", ignoreCase = true) }
+                    val isPlaylist = isMaster || tokens.any { it.equals("PLAYLIST", ignoreCase = true) }
+                    val isScript = tokens.any { it.equals("SCRIPT", ignoreCase = true) }
+                    val isActive = tokens.any { it.equals("ACTIVE", ignoreCase = true) }
+                    val durationSeconds = tokens
+                        .firstOrNull { it.startsWith("DUR=", ignoreCase = true) }
+                        ?.substringAfter('=')
+                        ?.toIntOrNull()
+                        ?.takeIf { it > 0 }
                     val effectiveTitle = title?.takeIf { it.isNotBlank() } ?: getPageTitle()
                     val cleanPoster = poster?.takeIf { it.startsWith("http", ignoreCase = true) }
+                    val sourceLabel = when {
+                        isPlaylist -> "Manifest"
+                        isActive -> "Player"
+                        isScript -> "Script"
+                        else -> "DOM/XHR"
+                    }
 
                     val detected = VideoStreamExtractor.inspect(
                         rawUrl = url,
@@ -1421,24 +1452,33 @@ private fun createConfiguredWebView(
                         pageTitle = effectiveTitle,
                         referer = referer,
                         userAgent = defaultUserAgent,
-                        source = if (isPlaylist) "Manifest" else "DOM/XHR",
+                        frameUrl = frameUrl?.takeIf { it.isNotBlank() } ?: referer,
+                        source = sourceLabel,
                         forcePlaylist = isPlaylist,
                         forceMasterPlaylist = isMaster,
                         verified = isPlaylist,
+                        isActivePlayer = isActive,
+                        durationSeconds = durationSeconds,
                         posterUrl = cleanPoster
                     )
                     if (detected != null) {
                         if (!detected.isJunk) {
-                            onRememberVideoHost(detected)
+                            if (detected.isSegment) {
+                                mainHandler.post { onSegmentActivity(detected.url) }
+                            } else {
+                                onRememberVideoHost(detected)
+                            }
                             mainHandler.post { onStreamDetected(detected) }
                         }
                     } else {
                         for (embedded in VideoStreamExtractor.extractEmbeddedStreamUrls(url)) {
+                            if (AdBlockEngine.isExplicitVideoAdUrl(embedded)) continue
                             val sub = VideoStreamExtractor.inspect(
                                 rawUrl = embedded,
                                 pageTitle = effectiveTitle,
                                 referer = referer,
                                 userAgent = defaultUserAgent,
+                                frameUrl = frameUrl?.takeIf { it.isNotBlank() } ?: referer,
                                 source = "Embed",
                                 posterUrl = cleanPoster
                             )
@@ -1454,6 +1494,20 @@ private fun createConfiguredWebView(
                             pageTitle = effectiveTitle,
                             defaultUserAgent = defaultUserAgent
                         )
+                    }
+                }
+
+                @JavascriptInterface
+                fun onActiveVideoFrame(
+                    frameUrl: String?,
+                    durationSec: Int,
+                    width: Int,
+                    height: Int
+                ) {
+                    val safeFrame = frameUrl?.takeIf { it.isNotBlank() } ?: return
+                    if (AdBlockEngine.isExplicitVideoAdUrl(safeFrame)) return
+                    mainHandler.post {
+                        onActiveVideoFrame(safeFrame, durationSec.coerceAtLeast(0), width.coerceAtLeast(0), height.coerceAtLeast(0))
                     }
                 }
             },
@@ -1725,16 +1779,21 @@ private fun createConfiguredWebView(
                 if (url.isNullOrBlank()) return
                 val referer = getPageUrl().takeIf { it.isNotBlank() }
                 val title = getPageTitle()
-                val detected = VideoStreamExtractor.inspect(
+                val detected = if (AdBlockEngine.isExplicitVideoAdUrl(url)) null else VideoStreamExtractor.inspect(
                     rawUrl = url,
                     pageTitle = title,
                     referer = referer,
                     userAgent = defaultUserAgent,
+                    frameUrl = referer,
                     source = "Resource"
                 )
                 if (detected != null) {
                     if (!detected.isJunk) {
-                        onRememberVideoHost(detected)
+                        if (detected.isSegment) {
+                            mainHandler.post { onSegmentActivity(detected.url) }
+                        } else {
+                            onRememberVideoHost(detected)
+                        }
                         mainHandler.post { onStreamDetected(detected) }
                         if (detected.isPlaylist || !detected.isSegment) {
                             streamProber.maybeProbe(
@@ -1799,19 +1858,24 @@ private fun createConfiguredWebView(
                         }
                         ?.trim()
                     val title = getPageTitle()
-                    val detected = VideoStreamExtractor.inspect(
+                    val detected = if (AdBlockEngine.isExplicitVideoAdUrl(reqUrl)) null else VideoStreamExtractor.inspect(
                         rawUrl = reqUrl,
                         mimeType = mimeHint,
                         pageTitle = title,
                         referer = referer,
                         origin = origin,
                         userAgent = userAgent,
+                        frameUrl = referer,
                         source = "Network"
                     )
                     if (detected != null) {
                         if (!detected.isJunk) {
-                            onRememberVideoHost(detected)
-                            cookieManager.flush()
+                            if (detected.isSegment) {
+                                mainHandler.post { onSegmentActivity(detected.url) }
+                            } else {
+                                onRememberVideoHost(detected)
+                                cookieManager.flush()
+                            }
                             mainHandler.post { onStreamDetected(detected) }
                             if (detected.isPlaylist || !detected.isSegment) {
                                 streamProber.maybeProbe(
@@ -1829,12 +1893,14 @@ private fun createConfiguredWebView(
 
                     var hasEmbeddedStream = false
                     for (embedded in VideoStreamExtractor.extractEmbeddedStreamUrls(reqUrl)) {
+                        if (AdBlockEngine.isExplicitVideoAdUrl(embedded)) continue
                         val sub = VideoStreamExtractor.inspect(
                             rawUrl = embedded,
                             pageTitle = title,
                             referer = referer,
                             origin = origin,
                             userAgent = userAgent,
+                            frameUrl = referer,
                             source = "Embed"
                         )
                         if (sub != null && !sub.isJunk) {
