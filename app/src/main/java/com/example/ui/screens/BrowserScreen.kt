@@ -1516,14 +1516,24 @@ private fun createConfiguredWebView(
 
         webChromeClient = object : WebChromeClient() {
             private var injectedAtProgressUrl: String? = null
+            private var lastUnsandboxBucketUrl: String? = null
+            private var lastUnsandboxBucket = -1
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 onProgressChanged(newProgress)
-                if (view != null && newProgress in 20..95) {
+                if (view != null && newProgress in 10..95) {
                     val url = view.url.orEmpty()
-                    if (url.startsWith("http") && url != injectedAtProgressUrl) {
-                        injectedAtProgressUrl = url
-                        view.evaluateJavascript(VideoStreamExtractor.SNIFFER_JAVASCRIPT, null)
+                    if (url.startsWith("http")) {
+                        val bucket = newProgress / 20
+                        if (url != lastUnsandboxBucketUrl || bucket != lastUnsandboxBucket) {
+                            lastUnsandboxBucketUrl = url
+                            lastUnsandboxBucket = bucket
+                            view.evaluateJavascript(VideoStreamExtractor.UNSANDBOX_FAST_JAVASCRIPT, null)
+                        }
+                        if (newProgress >= 20 && url != injectedAtProgressUrl) {
+                            injectedAtProgressUrl = url
+                            view.evaluateJavascript(VideoStreamExtractor.SNIFFER_JAVASCRIPT, null)
+                        }
                     }
                 }
             }
@@ -1713,6 +1723,7 @@ private fun createConfiguredWebView(
                 if (!url.isNullOrBlank()) {
                     onPageStarted(url)
                     if (url.startsWith("http")) {
+                        view?.evaluateJavascript(VideoStreamExtractor.UNSANDBOX_FAST_JAVASCRIPT, null)
                         view?.evaluateJavascript(VideoStreamExtractor.SNIFFER_JAVASCRIPT, null)
                     }
                 }

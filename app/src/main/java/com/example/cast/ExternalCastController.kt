@@ -757,10 +757,18 @@ class ExternalCastController(
                                     errorMessage = null
                                 )
                             } else if (sawActivePlayback || pollCount > 10 || (pollCount > 6 && (status.phase == PlaybackPhase.ENDED || status.phase == PlaybackPhase.STOPPED))) {
-                                currentPhase = if (status.phase == PlaybackPhase.ENDED) PlaybackPhase.ENDED else PlaybackPhase.STOPPED
                                 activeRenderer = null
                                 stopPolling()
-                                postUpdate(phase = currentPhase)
+                                if (!sawActivePlayback && status.phase != PlaybackPhase.ENDED) {
+                                    currentPhase = PlaybackPhase.ERROR
+                                    postUpdate(
+                                        phase = PlaybackPhase.ERROR,
+                                        errorMessage = status.errorMessage ?: "CastBeam TV could not open this stream."
+                                    )
+                                } else {
+                                    currentPhase = if (status.phase == PlaybackPhase.ENDED) PlaybackPhase.ENDED else PlaybackPhase.STOPPED
+                                    postUpdate(phase = currentPhase)
+                                }
                                 mainHandler.post { onSessionEnded() }
                                 return@execute
                             }

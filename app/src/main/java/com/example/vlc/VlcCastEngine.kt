@@ -35,6 +35,7 @@ import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.io.FileDescriptor
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "VlcCastEngine"
 
@@ -131,6 +132,9 @@ class VlcCastEngine(context: Context) {
     private var castV2ActiveForCurrentStream = false
     @Volatile
     private var userRequestedStop = false
+    private val playbackGeneration = AtomicLong(0L)
+    @Volatile
+    private var activeMediaGeneration = 0L
     private var liveReconnectAttempts = 0
     private var lastHealthyPlayAtMs = 0L
     private var pendingLiveReconnectRunnable: Runnable? = null
@@ -1362,6 +1366,9 @@ class VlcCastEngine(context: Context) {
         val externalTarget = if (!forceLocal) activeExternalDevice else null
         if (externalTarget != null) {
             val normalizedExt = extension.lowercase(Locale.US)
+            playbackGeneration.incrementAndGet()
+            activeMediaGeneration = playbackGeneration.get()
+            userRequestedStop = false
             lastPlaybackUrl = url
             lastPlaybackTitle = title
             lastPlaybackExtension = normalizedExt
@@ -1451,6 +1458,8 @@ class VlcCastEngine(context: Context) {
             !url.contains("localhost")
 
         if (canUseDirectCastV2 && selectedRenderer != null) {
+            playbackGeneration.incrementAndGet()
+            activeMediaGeneration = playbackGeneration.get()
             isInternalReconnect = false
             isCastV2FallbackAttempt = false
             lastForcedH264Transcode = false
@@ -1556,6 +1565,8 @@ class VlcCastEngine(context: Context) {
                 lastAutoRetryWithH264Url = null
             }
             isRestartingPlayback = isActivelyStreaming()
+            val newGen = playbackGeneration.incrementAndGet()
+            activeMediaGeneration = newGen
             lastPlaybackUrl = playbackSourceUrl
             lastPlaybackTitle = title
             lastPlaybackExtension = normalizedExt
@@ -1994,6 +2005,8 @@ class VlcCastEngine(context: Context) {
 
     fun stopPlayback() {
         userRequestedStop = true
+        playbackGeneration.incrementAndGet()
+        activeMediaGeneration = playbackGeneration.get()
         cancelLiveReconnect()
         LocalStreamProxy.pinActiveUrl(null)
         if (activeExternalDevice != null || externalController.hasActiveSession()) {
@@ -2885,7 +2898,11 @@ class VlcCastEngine(context: Context) {
     }
 
     private val playerEventListener = MediaPlayer.EventListener { event ->
+        val eventGen = activeMediaGeneration
         mainHandler.post {
+            if (eventGen != playbackGeneration.get()) {
+                return@post
+            }
             when (event.type) {
                 MediaPlayer.Event.Opening -> {
                     _snapshot.update {
@@ -2956,7 +2973,18 @@ class VlcCastEngine(context: Context) {
                     }
                     stopPlaybackPoll()
                     releasePlaybackLocks()
-                    _snapshot.update { it.copy(phase = PlaybackPhase.STOPPED) }
+                    if (userRequestedStop) {
+                        _snapshot.update { it.copy(phase = PlaybackPhase.STOPPED) }
+                    } else {
+                        Log.w(TAG, "Unexpected LibVLC Stopped event for $lastPlaybackUrl; keeping player open with error")
+                        _snapshot.update {
+                            it.copy(
+                                phase = PlaybackPhase.ERROR,
+                                isMetadataLoading = false,
+                                lastErrorMessage = "Stream stopped unexpectedly. Try another detected stream or reload the page."
+                            )
+                        }
+                    }
                     CastPlaybackService.stop(appContext)
                 }
 
@@ -3206,6 +3234,8 @@ class VlcCastEngine(context: Context) {
         if (isReleased) return
         isReleased = true
         userRequestedStop = true
+        playbackGeneration.incrementAndGet()
+        activeMediaGeneration = playbackGeneration.get()
         cancelLiveReconnect()
         LocalStreamProxy.pinActiveUrl(null)
         cancelSeekWatchdog()
