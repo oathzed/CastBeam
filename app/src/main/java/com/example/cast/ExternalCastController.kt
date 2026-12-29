@@ -756,7 +756,7 @@ class ExternalCastController(
                                     volume = status.volume,
                                     errorMessage = null
                                 )
-                            } else if (sawActivePlayback || pollCount > 10 || status.phase == PlaybackPhase.ENDED || status.phase == PlaybackPhase.STOPPED) {
+                            } else if (sawActivePlayback || pollCount > 10 || (pollCount > 6 && (status.phase == PlaybackPhase.ENDED || status.phase == PlaybackPhase.STOPPED))) {
                                 currentPhase = if (status.phase == PlaybackPhase.ENDED) PlaybackPhase.ENDED else PlaybackPhase.STOPPED
                                 activeRenderer = null
                                 stopPolling()

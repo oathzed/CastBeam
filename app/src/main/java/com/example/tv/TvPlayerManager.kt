@@ -16,6 +16,7 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TV_PLAYER_TAG = "TvPlayerManager"
 
@@ -61,6 +62,7 @@ object TvPlayerManager {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val initLock = Any()
+    private val playbackGeneration = AtomicLong(0L)
 
     @Volatile
     private var libVLC: LibVLC? = null
@@ -70,6 +72,12 @@ object TvPlayerManager {
 
     @Volatile
     private var attachedLayout: VLCVideoLayout? = null
+
+    @Volatile
+    private var attachedToPlayerLayout: VLCVideoLayout? = null
+
+    @Volatile
+    private var pendingReconnectRunnable: Runnable? = null
 
     @Volatile
     private var pendingPlayRequest: PendingPlay? = null
@@ -99,6 +107,9 @@ object TvPlayerManager {
     private var mediaStartEpochMs = 0L
 
     @Volatile
+    private var activeMediaGeneration = 0L
+
+    @Volatile
     private var lastObservedPlayingPosMs = 0L
 
     @Volatile
@@ -114,6 +125,7 @@ object TvPlayerManager {
     val state: StateFlow<TvPlayerState> = _state.asStateFlow()
 
     private data class PendingPlay(
+        val gen: Long,
         val url: String,
         val title: String,
         val startTimeMs: Long,
@@ -124,7 +136,11 @@ object TvPlayerManager {
 
     private val eventListener = MediaPlayer.EventListener { event ->
         val player = mediaPlayer ?: return@EventListener
+        val eventGen = activeMediaGeneration
         mainHandler.post {
+            if (eventGen != playbackGeneration.get()) {
+                return@post
+            }
             when (event.type) {
                 MediaPlayer.Event.Opening -> {
                     isTransitioningMedia = false
@@ -188,7 +204,7 @@ object TvPlayerManager {
                         val current = _state.value
                         val elapsedMs = System.currentTimeMillis() - mediaStartEpochMs
                         if (current.isActive && current.url != null && autoReconnectAttempts < 2 && elapsedMs < 30_000L) {
-                            scheduleAutoReconnect(current.url, current.title, current.positionMs, current.decoderMode, "transient stop")
+                            scheduleAutoReconnect(eventGen, current.url, current.title, current.positionMs, current.decoderMode, "transient stop")
                             return@post
                         }
                     }
@@ -227,7 +243,7 @@ object TvPlayerManager {
                     )
                     if (endedUnexpectedlyEarly) {
                         if (autoReconnectAttempts < 2) {
-                            scheduleAutoReconnect(current.url!!, current.title, posMs, current.decoderMode, "premature EOF")
+                            scheduleAutoReconnect(eventGen, current.url!!, current.title, posMs, current.decoderMode, "premature EOF")
                             return@post
                         }
                         _state.update {
@@ -258,6 +274,7 @@ object TvPlayerManager {
                             triedSoftwareFallback = true
                             Log.i(TV_PLAYER_TAG, "Retrying playback in FFMPEG_SW mode after HW error")
                             scheduleAutoReconnect(
+                                eventGen,
                                 current.url,
                                 current.title,
                                 maxOf(current.positionMs, lastObservedPlayingPosMs),
@@ -268,6 +285,7 @@ object TvPlayerManager {
                         }
                         if (autoReconnectAttempts < 2) {
                             scheduleAutoReconnect(
+                                eventGen,
                                 current.url,
                                 current.title,
                                 maxOf(current.positionMs, lastObservedPlayingPosMs),
@@ -325,14 +343,51 @@ object TvPlayerManager {
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun bestDecoderModeForDisplay(appContext: Context): TvDecoderMode {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val dm = appContext.getSystemService(android.hardware.display.DisplayManager::class.java)
-            val isHdr = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.isHdr ?: false
-            return if (isHdr) TvDecoderMode.HDR_DIRECT else TvDecoderMode.FFMPEG_SW
-        }
+    private fun bestDecoderModeForDisplay(): TvDecoderMode {
+        // Always start with hardware MediaCodec decoding on SurfaceView: smooth 1080p/4K playback on
+        // SDR Android TVs and zero-copy HDR10/HLG BT.2020 on HDR TVs. Falls back automatically to
+        // FFMPEG_SW if MediaCodec reports an error for a particular stream.
         return TvDecoderMode.HDR_DIRECT
+    }
+
+    private fun cancelPendingReconnect() {
+        pendingReconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReconnectRunnable = null
+    }
+
+    /**
+     * Marks an incoming `/play` session as active before TvPlayerActivity finishes launching
+     * so stale `STOPPED`/`closedByUser` state cannot close the new player or drop the phone poll.
+     */
+    fun prepareForIncomingPlay(streamUrl: String, title: String, startTimeMs: Long = 0L) {
+        val cleanedUrl = streamUrl.trim()
+        if (cleanedUrl.isEmpty()) return
+        val displayTitle = title.trim().ifBlank { "Cast Stream" }
+        playbackGeneration.incrementAndGet()
+        cancelPendingReconnect()
+        userRequestedStop = false
+        isTransitioningMedia = true
+        mediaStartEpochMs = System.currentTimeMillis()
+        _state.update {
+            it.copy(
+                isActive = true,
+                phase = PlaybackPhase.OPENING,
+                url = cleanedUrl,
+                title = displayTitle,
+                positionMs = startTimeMs.coerceAtLeast(0L),
+                durationMs = 0L,
+                isSeekable = false,
+                isLive = false,
+                bufferingPercent = 0f,
+                errorMessage = null,
+                audioTracks = emptyList(),
+                selectedAudioTrackId = -1,
+                subtitleTracks = emptyList(),
+                selectedSubtitleTrackId = -1,
+                decoderMode = bestDecoderModeForDisplay(),
+                closedByUser = false
+            )
+        }
     }
 
     fun play(
@@ -359,7 +414,9 @@ object TvPlayerManager {
         val appContext = context.applicationContext
         appContextRef = appContext
         val displayTitle = title.trim().ifBlank { "Cast Stream" }
-        val mode = bestDecoderModeForDisplay(appContext)
+        val mode = bestDecoderModeForDisplay()
+        val gen = playbackGeneration.incrementAndGet()
+        cancelPendingReconnect()
         lastHttpReferer = httpReferer?.takeIf { it.isNotBlank() }
         lastHttpUserAgent = httpUserAgent?.takeIf { it.isNotBlank() }
         lastHttpCookies = httpCookies?.takeIf { it.isNotBlank() }
@@ -394,9 +451,13 @@ object TvPlayerManager {
         val player = mediaPlayer
         val vlc = libVLC
         if (player != null && vlc != null) {
-            mainHandler.post { startMediaInternal(vlc, player, cleanedUrl, startTimeMs, mode) }
+            mainHandler.post {
+                if (gen != playbackGeneration.get()) return@post
+                startMediaInternal(gen, vlc, player, cleanedUrl, startTimeMs, mode)
+            }
         } else {
             pendingPlayRequest = PendingPlay(
+                gen,
                 cleanedUrl,
                 displayTitle,
                 startTimeMs,
@@ -417,12 +478,15 @@ object TvPlayerManager {
     }
 
     private fun scheduleAutoReconnect(
+        expectedGen: Long,
         url: String,
         title: String,
         resumeMs: Long,
         decoderMode: TvDecoderMode,
         reason: String
     ) {
+        if (expectedGen != playbackGeneration.get()) return
+        cancelPendingReconnect()
         autoReconnectAttempts += 1
         Log.i(TV_PLAYER_TAG, "Auto-reconnecting TV player (attempt $autoReconnectAttempts, mode=$decoderMode) due to $reason")
         isTransitioningMedia = true
@@ -437,12 +501,36 @@ object TvPlayerManager {
                 closedByUser = false
             )
         }
-        mainHandler.postDelayed({
-            if (userRequestedStop) return@postDelayed
-            val vlc = libVLC ?: return@postDelayed
-            val player = mediaPlayer ?: return@postDelayed
-            startMediaInternal(vlc, player, url, resumeMs, decoderMode)
-        }, 700L)
+        val runnable = Runnable {
+            pendingReconnectRunnable = null
+            if (userRequestedStop || expectedGen != playbackGeneration.get()) return@Runnable
+            val vlc = libVLC ?: return@Runnable
+            val player = mediaPlayer ?: return@Runnable
+            startMediaInternal(expectedGen, vlc, player, url, resumeMs, decoderMode)
+        }
+        pendingReconnectRunnable = runnable
+        mainHandler.postDelayed(runnable, 700L)
+    }
+
+    private fun ensureLayoutAttachedToPlayer(player: MediaPlayer, layout: VLCVideoLayout) {
+        if (attachedToPlayerLayout === layout) {
+            runCatching { player.updateVideoSurfaces() }
+            return
+        }
+        runCatching {
+            if (attachedToPlayerLayout != null) {
+                player.detachViews()
+            }
+            // SurfaceView (useTextureView = false) enables true 10-bit BT.2020 HDR overlay pass-through
+            // instead of flattening video into an 8-bit SDR sRGB TextureView.
+            player.attachViews(layout, null, true, false)
+            attachedToPlayerLayout = layout
+            if (player.isPlaying) {
+                player.updateVideoSurfaces()
+            }
+        }.onFailure {
+            Log.w(TV_PLAYER_TAG, "Failed attaching TV VLCVideoLayout", it)
+        }
     }
 
     fun attachLayout(layout: VLCVideoLayout) {
@@ -453,17 +541,7 @@ object TvPlayerManager {
                 appContextRef?.let { ensureEngineAsync(it) }
                 return@post
             }
-            runCatching {
-                player.detachViews()
-                // SurfaceView (useTextureView = false) enables true 10-bit BT.2020 HDR overlay pass-through
-                // instead of flattening video into an 8-bit SDR sRGB TextureView.
-                player.attachViews(layout, null, true, false)
-                if (player.isPlaying) {
-                    player.updateVideoSurfaces()
-                }
-            }.onFailure {
-                Log.w(TV_PLAYER_TAG, "Failed attaching TV VLCVideoLayout", it)
-            }
+            ensureLayoutAttachedToPlayer(player, layout)
         }
     }
 
@@ -471,7 +549,10 @@ object TvPlayerManager {
         mainHandler.post {
             if (attachedLayout !== layout) return@post
             attachedLayout = null
-            runCatching { mediaPlayer?.detachViews() }
+            if (attachedToPlayerLayout === layout) {
+                attachedToPlayerLayout = null
+                runCatching { mediaPlayer?.detachViews() }
+            }
         }
     }
 
@@ -548,11 +629,14 @@ object TvPlayerManager {
     }
 
     fun stop(closedByUser: Boolean = true) {
+        val stopGen = playbackGeneration.incrementAndGet()
+        cancelPendingReconnect()
         userRequestedStop = closedByUser
         isTransitioningMedia = false
         pendingPlayRequest = null
         pendingResumeMs = 0L
         mainHandler.post {
+            if (stopGen != playbackGeneration.get()) return@post
             runCatching { mediaPlayer?.stop() }
             _state.update {
                 it.copy(
@@ -569,9 +653,12 @@ object TvPlayerManager {
     }
 
     fun release() {
+        val releaseGen = playbackGeneration.incrementAndGet()
+        cancelPendingReconnect()
         pendingPlayRequest = null
         pendingResumeMs = 0L
         mainHandler.post {
+            if (releaseGen != playbackGeneration.get()) return@post
             runCatching {
                 mediaPlayer?.setEventListener(null)
                 mediaPlayer?.detachViews()
@@ -582,6 +669,7 @@ object TvPlayerManager {
             mediaPlayer = null
             libVLC = null
             attachedLayout = null
+            attachedToPlayerLayout = null
             _state.value = TvPlayerState()
         }
     }
@@ -618,15 +706,16 @@ object TvPlayerManager {
 
                 mainHandler.post {
                     attachedLayout?.let { layout ->
-                        runCatching { player.attachViews(layout, null, true, false) }
+                        ensureLayoutAttachedToPlayer(player, layout)
                     }
                     val pending = pendingPlayRequest
                     pendingPlayRequest = null
-                    if (pending != null) {
+                    if (pending != null && pending.gen == playbackGeneration.get()) {
                         lastHttpReferer = pending.httpReferer
                         lastHttpUserAgent = pending.httpUserAgent
                         lastHttpCookies = pending.httpCookies
                         startMediaInternal(
+                            pending.gen,
                             vlc,
                             player,
                             pending.url,
@@ -655,20 +744,19 @@ object TvPlayerManager {
     }
 
     private fun startMediaInternal(
+        gen: Long,
         vlc: LibVLC,
         player: MediaPlayer,
         streamUrl: String,
         startTimeMs: Long,
         decoderMode: TvDecoderMode
     ) {
+        if (gen != playbackGeneration.get()) return
         try {
             pendingResumeMs = startTimeMs.coerceAtLeast(0L)
+            activeMediaGeneration = gen
             attachedLayout?.let { layout ->
-                runCatching {
-                    player.detachViews()
-                    // Always use SurfaceView (useTextureView = false) for accurate HDR/BT.2020 color output.
-                    player.attachViews(layout, null, true, false)
-                }
+                ensureLayoutAttachedToPlayer(player, layout)
             }
             val media = Media(vlc, Uri.parse(streamUrl)).apply {
                 addOption(":network-caching=4000")
@@ -685,13 +773,13 @@ object TvPlayerManager {
                 lastHttpCookies?.let { addOption(":http-cookies=$it") }
                 if (decoderMode == TvDecoderMode.FFMPEG_SW) {
                     // Use LibVLC's bundled FFmpeg (avcodec) software decoder cleanly
-                    // so HDR streams are tone-mapped on SDR TVs without choking on frames.
+                    // as fallback when hardware decoding fails on a stream.
                     setHWDecoderEnabled(false, false)
                     addOption(":avcodec-hw=none")
                     addOption(":avcodec-fast")
                     addOption(":avcodec-skiploopfilter=1")
                 } else {
-                    // MediaCodec HW pass-through on SurfaceView for zero-copy HDR10/HLG BT.2020 output.
+                    // MediaCodec HW pass-through on SurfaceView for smooth SDR & HDR10/HLG BT.2020 output.
                     setHWDecoderEnabled(true, false)
                     addOption(":avcodec-hw=any")
                 }
@@ -706,12 +794,14 @@ object TvPlayerManager {
             player.play()
         } catch (t: Throwable) {
             Log.w(TV_PLAYER_TAG, "Failed starting media $streamUrl", t)
-            _state.update {
-                it.copy(
-                    isActive = false,
-                    phase = PlaybackPhase.ERROR,
-                    errorMessage = t.localizedMessage ?: "Unable to open stream."
-                )
+            if (gen == playbackGeneration.get()) {
+                _state.update {
+                    it.copy(
+                        isActive = false,
+                        phase = PlaybackPhase.ERROR,
+                        errorMessage = t.localizedMessage ?: "Unable to open stream."
+                    )
+                }
             }
         }
     }

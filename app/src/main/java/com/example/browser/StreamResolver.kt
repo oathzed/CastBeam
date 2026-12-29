@@ -52,7 +52,8 @@ object StreamResolver {
         val cookies: String?,
         val errorMessage: String? = null,
         val resolvedFromWrapper: Boolean = false,
-        val suppressOrigin: Boolean = false
+        val suppressOrigin: Boolean = false,
+        val suppressReferer: Boolean = false
     )
 
     /**
@@ -193,8 +194,9 @@ object StreamResolver {
                 is HopOutcome.DirectStream -> {
                     val ext = result.extension.ifBlank { currentExt.ifBlank { "mp4" } }
                     val urlHasMatchingExt = result.finalUrl.lowercase(Locale.US).contains(".$ext")
-                    val effectiveOriginForStream = if (result.droppedOrigin) null else effectiveOrigin
-                    val hasHeaders = !lastReferer.isNullOrBlank() ||
+                    val effectiveRefererForStream = if (result.droppedReferer) null else lastReferer
+                    val effectiveOriginForStream = if (result.droppedOrigin || result.droppedReferer) null else effectiveOrigin
+                    val hasHeaders = !effectiveRefererForStream.isNullOrBlank() ||
                         !effectiveOriginForStream.isNullOrBlank() ||
                         !mergedCookies.isNullOrBlank()
                     val needsProxy = hasHeaders || result.isPlaylist || !urlHasMatchingExt
@@ -205,12 +207,13 @@ object StreamResolver {
                         isLive = result.isLive,
                         mimeType = result.mimeType,
                         needsProxy = needsProxy,
-                        referer = lastReferer,
+                        referer = effectiveRefererForStream,
                         origin = effectiveOriginForStream,
                         userAgent = userAgent,
                         cookies = mergedCookies,
                         resolvedFromWrapper = resolvedFromWrapper,
-                        suppressOrigin = result.droppedOrigin
+                        suppressOrigin = result.droppedOrigin || result.droppedReferer,
+                        suppressReferer = result.droppedReferer
                     )
                 }
 
@@ -364,7 +367,8 @@ object StreamResolver {
             val mimeType: String?,
             val isPlaylist: Boolean,
             val isLive: Boolean,
-            val droppedOrigin: Boolean = false
+            val droppedOrigin: Boolean = false,
+            val droppedReferer: Boolean = false
         ) : HopOutcome()
 
         data class Wrapper(
@@ -385,11 +389,12 @@ object StreamResolver {
         cookies: String?
     ): HopOutcome {
         return try {
-            fun buildReq(includeOrigin: Boolean): Request {
+            fun buildReq(includeOrigin: Boolean, includeReferer: Boolean): Request {
                 val builder = Request.Builder()
                     .url(url)
                     .header("Accept", "*/*")
-                if (!referer.isNullOrBlank()) builder.header("Referer", referer)
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                if (includeReferer && !referer.isNullOrBlank()) builder.header("Referer", referer)
                 if (includeOrigin && !origin.isNullOrBlank()) builder.header("Origin", origin)
                 if (!userAgent.isNullOrBlank()) builder.header("User-Agent", userAgent)
                 if (!cookies.isNullOrBlank()) builder.header("Cookie", cookies)
@@ -397,11 +402,33 @@ object StreamResolver {
             }
 
             var droppedOrigin = false
-            var respObj = client.newCall(buildReq(includeOrigin = !origin.isNullOrBlank())).execute()
+            var droppedReferer = false
+            var respObj = client.newCall(
+                buildReq(
+                    includeOrigin = !origin.isNullOrBlank(),
+                    includeReferer = !referer.isNullOrBlank()
+                )
+            ).execute()
             if ((respObj.code == 401 || respObj.code == 403) && !origin.isNullOrBlank()) {
                 respObj.close()
                 droppedOrigin = true
-                respObj = client.newCall(buildReq(includeOrigin = false)).execute()
+                respObj = client.newCall(
+                    buildReq(
+                        includeOrigin = false,
+                        includeReferer = !referer.isNullOrBlank()
+                    )
+                ).execute()
+            }
+            if ((respObj.code == 401 || respObj.code == 403) && !referer.isNullOrBlank()) {
+                respObj.close()
+                droppedOrigin = true
+                droppedReferer = true
+                respObj = client.newCall(
+                    buildReq(
+                        includeOrigin = false,
+                        includeReferer = false
+                    )
+                ).execute()
             }
 
             respObj.use { response ->
@@ -435,7 +462,8 @@ object StreamResolver {
                         mimeType = sig.mimeType,
                         isPlaylist = sig.isPlaylist,
                         isLive = sig.isLive,
-                        droppedOrigin = droppedOrigin
+                        droppedOrigin = droppedOrigin,
+                        droppedReferer = droppedReferer
                     )
                 }
 
@@ -457,7 +485,8 @@ object StreamResolver {
                         mimeType = contentType,
                         isPlaylist = true,
                         isLive = true,
-                        droppedOrigin = droppedOrigin
+                        droppedOrigin = droppedOrigin,
+                        droppedReferer = droppedReferer
                     )
                 }
 
@@ -470,7 +499,8 @@ object StreamResolver {
                         mimeType = contentType,
                         isPlaylist = false,
                         isLive = false,
-                        droppedOrigin = droppedOrigin
+                        droppedOrigin = droppedOrigin,
+                        droppedReferer = droppedReferer
                     )
                 }
 
@@ -490,7 +520,9 @@ object StreamResolver {
                     extension = guessExtensionFromUrl(finalUrl).ifBlank { "mp4" },
                     mimeType = contentType.takeIf { it.isNotBlank() },
                     isPlaylist = false,
-                    isLive = false
+                    isLive = false,
+                    droppedOrigin = droppedOrigin,
+                    droppedReferer = droppedReferer
                 )
             }
         } catch (_: Exception) {

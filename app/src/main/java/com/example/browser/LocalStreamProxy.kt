@@ -44,7 +44,8 @@ object LocalStreamProxy {
         val origin: String?,
         val userAgent: String?,
         val cookies: String?,
-        @Volatile var dropOrigin: Boolean = false
+        @Volatile var dropOrigin: Boolean = false,
+        @Volatile var dropReferer: Boolean = false
     )
 
     private const val MAX_SESSIONS = 32
@@ -121,10 +122,20 @@ object LocalStreamProxy {
         origin: String?,
         userAgent: String?,
         cookies: String?,
-        deriveOriginIfMissing: Boolean = true
+        deriveOriginIfMissing: Boolean = true,
+        dropRefererInitially: Boolean = false
     ): String {
         val port = ensureLoopbackStarted()
-        val session = storeSession(targetUrl, extension, referer, origin, userAgent, cookies, deriveOriginIfMissing)
+        val session = storeSession(
+            targetUrl,
+            extension,
+            referer,
+            origin,
+            userAgent,
+            cookies,
+            deriveOriginIfMissing,
+            dropRefererInitially
+        )
         return "http://127.0.0.1:$port/s/${session.id}/stream.${session.extension}"
     }
 
@@ -139,11 +150,21 @@ object LocalStreamProxy {
         origin: String?,
         userAgent: String?,
         cookies: String?,
-        deriveOriginIfMissing: Boolean = true
+        deriveOriginIfMissing: Boolean = true,
+        dropRefererInitially: Boolean = false
     ): String? {
         val wifiIp = getLocalWifiIpv4() ?: return null
         val port = ensureLanStarted()
-        val session = storeSession(targetUrl, extension, referer, origin, userAgent, cookies, deriveOriginIfMissing)
+        val session = storeSession(
+            targetUrl,
+            extension,
+            referer,
+            origin,
+            userAgent,
+            cookies,
+            deriveOriginIfMissing,
+            dropRefererInitially
+        )
         return "http://$wifiIp:$port/s/${session.id}/stream.${session.extension}"
     }
 
@@ -154,12 +175,13 @@ object LocalStreamProxy {
         origin: String?,
         userAgent: String?,
         cookies: String?,
-        deriveOriginIfMissing: Boolean = true
+        deriveOriginIfMissing: Boolean = true,
+        dropRefererInitially: Boolean = false
     ): Session {
         val id = UUID.randomUUID().toString().replace("-", "").take(12)
         val cleanExt = extension.lowercase(Locale.US).ifBlank { "m3u8" }
         val resolvedOrigin = origin?.takeIf { it.isNotBlank() }
-            ?: if (deriveOriginIfMissing) StreamResolver.deriveOrigin(referer) else null
+            ?: if (deriveOriginIfMissing && !dropRefererInitially) StreamResolver.deriveOrigin(referer) else null
         val session = Session(
             id = id,
             rootUrl = targetUrl,
@@ -168,7 +190,8 @@ object LocalStreamProxy {
             origin = resolvedOrigin,
             userAgent = userAgent?.takeIf { it.isNotBlank() },
             cookies = cookies?.takeIf { it.isNotBlank() },
-            dropOrigin = !deriveOriginIfMissing && origin.isNullOrBlank()
+            dropOrigin = dropRefererInitially || (!deriveOriginIfMissing && origin.isNullOrBlank()),
+            dropReferer = dropRefererInitially
         )
         synchronized(sessions) {
             if (sessions.size >= MAX_SESSIONS) {
@@ -329,11 +352,12 @@ object LocalStreamProxy {
 
                 val liveCookie = runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull()
                 val cookie = mergeCookies(session.cookies, liveCookie)
-                fun buildUpstreamRequest(includeOrigin: Boolean): Request {
+                fun buildUpstreamRequest(includeOrigin: Boolean, includeReferer: Boolean): Request {
                     val reqBuilder = Request.Builder()
                         .url(targetUrl)
                         .header("Accept", "*/*")
-                    if (!session.referer.isNullOrBlank()) reqBuilder.header("Referer", session.referer)
+                        .header("Accept-Language", "en-US,en;q=0.9")
+                    if (includeReferer && !session.referer.isNullOrBlank()) reqBuilder.header("Referer", session.referer)
                     if (includeOrigin && !session.origin.isNullOrBlank()) reqBuilder.header("Origin", session.origin)
                     if (!session.userAgent.isNullOrBlank()) reqBuilder.header("User-Agent", session.userAgent)
                     if (!cookie.isNullOrBlank()) reqBuilder.header("Cookie", cookie)
@@ -348,26 +372,65 @@ object LocalStreamProxy {
                     return reqBuilder.build()
                 }
 
+                val sendRefererInitially = !session.dropReferer && !session.referer.isNullOrBlank()
                 val sendOriginInitially = !session.dropOrigin && !session.origin.isNullOrBlank()
-                var upstreamResp = executeWithRetry(buildUpstreamRequest(includeOrigin = sendOriginInitially))
+                var upstreamResp = executeWithRetry(
+                    buildUpstreamRequest(
+                        includeOrigin = sendOriginInitially,
+                        includeReferer = sendRefererInitially
+                    )
+                )
                 if ((upstreamResp.code == 401 || upstreamResp.code == 403) && sendOriginInitially) {
                     upstreamResp.close()
-                    val retryResp = executeWithRetry(buildUpstreamRequest(includeOrigin = false))
-                    if (retryResp.isSuccessful || retryResp.code == 206) {
+                    val retryNoOrigin = executeWithRetry(
+                        buildUpstreamRequest(
+                            includeOrigin = false,
+                            includeReferer = sendRefererInitially
+                        )
+                    )
+                    if (retryNoOrigin.isSuccessful || retryNoOrigin.code == 206) {
                         session.dropOrigin = true
                         Log.i(TAG, "Upstream succeeded after dropping Origin header for ${session.id}")
                     }
-                    upstreamResp = retryResp
+                    upstreamResp = retryNoOrigin
+                }
+                if ((upstreamResp.code == 401 || upstreamResp.code == 403) && sendRefererInitially) {
+                    upstreamResp.close()
+                    val retryNoReferer = executeWithRetry(
+                        buildUpstreamRequest(
+                            includeOrigin = false,
+                            includeReferer = false
+                        )
+                    )
+                    if (retryNoReferer.isSuccessful || retryNoReferer.code == 206) {
+                        session.dropOrigin = true
+                        session.dropReferer = true
+                        Log.i(TAG, "Upstream succeeded after dropping Referer header for ${session.id}")
+                    }
+                    upstreamResp = retryNoReferer
                 }
 
                 upstreamResp.use { resp ->
                     val contentType = resp.header("Content-Type").orEmpty()
                     val lowerCt = contentType.substringBefore(';').trim().lowercase(Locale.US)
+                    val isDashPath = path.endsWith(".mpd", ignoreCase = true) ||
+                        (session.extension == "mpd" && path.startsWith("/s/")) ||
+                        extractPathExtension(targetUrl) == "mpd"
+                    val isExplicitVideo = (lowerCt.startsWith("video/") || lowerCt.startsWith("audio/")) &&
+                        !lowerCt.contains("mpegurl")
                     val isPlaylistCandidate = lowerCt.contains("mpegurl") ||
+                        lowerCt.contains("dash+xml") ||
                         isExplicitPlaylistRequest ||
+                        isDashPath ||
+                        path.startsWith("/s/") ||
                         lowerCt.startsWith("text/") ||
+                        lowerCt.startsWith("image/") ||
+                        lowerCt.startsWith("binary/") ||
+                        lowerCt.contains("xml") ||
+                        lowerCt.contains("json") ||
                         lowerCt.isBlank() ||
-                        lowerCt == "application/octet-stream"
+                        lowerCt == "application/octet-stream" ||
+                        lowerCt == "application/x-unknown"
 
                     if (!resp.isSuccessful && resp.code != 206) {
                         Log.w(TAG, "Upstream HTTP ${resp.code} for $method ${path.take(64)} -> ${targetUrl.take(120)}")
@@ -386,7 +449,7 @@ object LocalStreamProxy {
                                 resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
                                 resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
                             }
-                            appendDlnaHeaders(isLiveOrPlaylist = isExplicitPlaylistRequest)
+                            appendDlnaHeaders(isLiveOrPlaylist = isExplicitPlaylistRequest || isDashPath)
                             append("Connection: close\r\n\r\n")
                         }
                         out.write(headerText.toByteArray(Charsets.ISO_8859_1))
@@ -394,10 +457,9 @@ object LocalStreamProxy {
                         return
                     }
 
-                    val isExplicitVideo = lowerCt.startsWith("video/") && !lowerCt.contains("mpegurl")
-                    if (isPlaylistCandidate && (!isExplicitVideo || isExplicitPlaylistRequest) && resp.isSuccessful) {
+                    if (isPlaylistCandidate && (!isExplicitVideo || isExplicitPlaylistRequest || isDashPath) && resp.isSuccessful) {
                         val rawStream = body.byteStream()
-                        val peekBuf = ByteArray(64)
+                        val peekBuf = ByteArray(128)
                         var peekLen = 0
                         while (peekLen < peekBuf.size) {
                             val n = rawStream.read(peekBuf, peekLen, peekBuf.size - peekLen)
@@ -407,6 +469,7 @@ object LocalStreamProxy {
                         val prefix = String(peekBuf, 0, peekLen, Charsets.UTF_8)
                             .removePrefix("\uFEFF")
                             .trimStart()
+                        val lowerPrefix = prefix.lowercase(Locale.US)
 
                         if (prefix.startsWith("#EXTM3U")) {
                             val rest = readCappedBytes(rawStream, 2 * 1024 * 1024)
@@ -427,23 +490,55 @@ object LocalStreamProxy {
                             out.write(payload)
                             out.flush()
                             return
-                        } else {
-                            val resolvedCt = resolveSegmentContentType(path, contentType)
+                        } else if (prefix.contains("<MPD", ignoreCase = true) || isDashPath && lowerPrefix.startsWith("<?xml")) {
+                            val rest = readCappedBytes(rawStream, 2 * 1024 * 1024)
+                            val fullManifest = String(peekBuf, 0, peekLen, Charsets.UTF_8) +
+                                String(rest, Charsets.UTF_8)
+                            val finalBaseUrl = resp.request.url.toString()
+                            val rewritten = rewriteDashManifest(fullManifest, finalBaseUrl)
+                            val payload = rewritten.toByteArray(Charsets.UTF_8)
                             val headerText = buildString {
-                                append("HTTP/1.1 ${resp.code} ${resp.message.ifBlank { "OK" }}\r\n")
-                                append("Content-Type: $resolvedCt\r\n")
-                                resp.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
-                                resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
-                                resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
-                                appendDlnaHeaders(isLiveOrPlaylist = false)
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Content-Type: application/dash+xml\r\n")
+                                append("Content-Length: ${payload.size}\r\n")
+                                append("Cache-Control: no-cache\r\n")
+                                appendDlnaHeaders(isLiveOrPlaylist = true)
                                 append("Connection: close\r\n\r\n")
                             }
                             out.write(headerText.toByteArray(Charsets.ISO_8859_1))
-                            if (peekLen > 0) out.write(peekBuf, 0, peekLen)
-                            pipeStream(rawStream, out)
+                            out.write(payload)
                             out.flush()
                             return
+                        } else if (lowerPrefix.startsWith("<!doctype html") || lowerPrefix.startsWith("<html")) {
+                            val lowerPath = path.lowercase(Locale.US)
+                            val looksLikeMediaTarget = isExplicitPlaylistRequest ||
+                                isDashPath ||
+                                path.startsWith("/s/") ||
+                                lowerPath.endsWith(".ts") ||
+                                lowerPath.endsWith(".m4s") ||
+                                lowerPath.endsWith(".mp4")
+                            if (looksLikeMediaTarget) {
+                                Log.w(TAG, "Upstream returned HTML page (HTTP ${resp.code}) for media request ${path.take(64)} -> ${targetUrl.take(120)}")
+                                writeSimpleError(out, 502, "Bad Gateway")
+                                return
+                            }
                         }
+
+                        val resolvedCt = resolveSegmentContentType(path, contentType)
+                        val headerText = buildString {
+                            append("HTTP/1.1 ${resp.code} ${resp.message.ifBlank { "OK" }}\r\n")
+                            append("Content-Type: $resolvedCt\r\n")
+                            resp.header("Content-Length")?.let { append("Content-Length: $it\r\n") }
+                            resp.header("Content-Range")?.let { append("Content-Range: $it\r\n") }
+                            resp.header("Accept-Ranges")?.let { append("Accept-Ranges: $it\r\n") }
+                            appendDlnaHeaders(isLiveOrPlaylist = false)
+                            append("Connection: close\r\n\r\n")
+                        }
+                        out.write(headerText.toByteArray(Charsets.ISO_8859_1))
+                        if (peekLen > 0) out.write(peekBuf, 0, peekLen)
+                        pipeStream(rawStream, out)
+                        out.flush()
+                        return
                     }
 
                     val resolvedCt = resolveSegmentContentType(path, contentType)
@@ -690,6 +785,29 @@ object LocalStreamProxy {
         }
     }
 
+    private fun rewriteDashManifest(manifest: String, baseUrl: String): String {
+        val baseDir = baseUrl.substringBefore('?').substringBefore('#').let { clean ->
+            val slash = clean.lastIndexOf('/')
+            if (slash > clean.indexOf("://") + 2) clean.substring(0, slash + 1) else "$clean/"
+        }
+        val baseUrlTagRegex = Regex("""<BaseURL>([^<]+)</BaseURL>""", RegexOption.IGNORE_CASE)
+        if (baseUrlTagRegex.containsMatchIn(manifest)) {
+            return baseUrlTagRegex.replace(manifest) { m ->
+                val raw = m.groupValues[1].trim()
+                if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+                    m.value
+                } else {
+                    val abs = runCatching { URI(baseUrl).resolve(raw).toString() }.getOrDefault("$baseDir$raw")
+                    "<BaseURL>$abs</BaseURL>"
+                }
+            }
+        }
+        val mpdOpenRegex = Regex("""<MPD\b[^>]*>""", RegexOption.IGNORE_CASE)
+        val match = mpdOpenRegex.find(manifest) ?: return manifest
+        val insertion = "${match.value}\n  <BaseURL>$baseDir</BaseURL>"
+        return manifest.replaceRange(match.range, insertion)
+    }
+
     private fun readCappedBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)
@@ -712,6 +830,9 @@ object LocalStreamProxy {
                 val n = input.read(buf)
                 if (n <= 0) break
                 output.write(buf, 0, n)
+                // Flush immediately so live TS chunks, fMP4 init atoms, and small MP4 reads never stall
+                // waiting for the 64 KB BufferedOutputStream buffer to fill.
+                output.flush()
             }
         } finally {
             if (prevPriority != null) {

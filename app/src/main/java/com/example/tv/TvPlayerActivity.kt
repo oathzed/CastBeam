@@ -134,11 +134,16 @@ class TvPlayerActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(playerState.phase, playerState.closedByUser) {
-                    if (playerState.phase == PlaybackPhase.STOPPED && playerState.closedByUser) {
+                LaunchedEffect(playerState.phase, playerState.closedByUser, playerState.url) {
+                    if (playerState.phase == PlaybackPhase.STOPPED && playerState.closedByUser && !playerState.isActive) {
+                        val stoppedUrl = playerState.url
                         delay(200L)
                         val latest = TvPlayerManager.state.value
-                        if (latest.phase == PlaybackPhase.STOPPED && latest.closedByUser) {
+                        if (latest.phase == PlaybackPhase.STOPPED &&
+                            latest.closedByUser &&
+                            !latest.isActive &&
+                            latest.url == stoppedUrl
+                        ) {
                             finish()
                         }
                     }

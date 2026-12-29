@@ -176,11 +176,13 @@ object TvCompanionServer {
             httpUserAgent = httpUserAgent,
             httpCookies = httpCookies
         )
+        TvPlayerManager.prepareForIncomingPlay(cleanedUrl, displayTitle, startTimeMs)
         return try {
             appContext.startActivity(intent)
             _status.update { it.copy(lastEvent = "Playing: $displayTitle") }
             true to null
         } catch (t: Throwable) {
+            TvPlayerManager.stop(closedByUser = false)
             val msg = "Could not open CastBeam TV Player: enable Display over other apps on TV."
             _status.update { it.copy(lastEvent = msg) }
             Log.w(TV_TAG, "Failed opening TvPlayerActivity", t)

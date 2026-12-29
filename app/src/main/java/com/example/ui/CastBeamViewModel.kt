@@ -1075,6 +1075,7 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
 
             val playbackUrl = if (resolved.needsProxy) {
                 val allowDerivedOrigin = !resolved.suppressOrigin
+                val dropReferer = resolved.suppressReferer
                 if (isLanTv) {
                     val lanUrl = LocalStreamProxy.registerLan(
                         targetUrl = resolved.url,
@@ -1083,7 +1084,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
                         cookies = resolved.cookies,
-                        deriveOriginIfMissing = allowDerivedOrigin
+                        deriveOriginIfMissing = allowDerivedOrigin,
+                        dropRefererInitially = dropReferer
                     )
                     if (lanUrl == null) {
                         vlcEngine.reportStreamError(
@@ -1103,7 +1105,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
                         cookies = resolved.cookies,
-                        deriveOriginIfMissing = allowDerivedOrigin
+                        deriveOriginIfMissing = allowDerivedOrigin,
+                        dropRefererInitially = dropReferer
                     ) ?: LocalStreamProxy.register(
                         targetUrl = resolved.url,
                         extension = resolved.extension,
@@ -1111,7 +1114,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
                         cookies = resolved.cookies,
-                        deriveOriginIfMissing = allowDerivedOrigin
+                        deriveOriginIfMissing = allowDerivedOrigin,
+                        dropRefererInitially = dropReferer
                     )
                 } else {
                     LocalStreamProxy.register(
@@ -1121,7 +1125,8 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                         origin = resolved.origin,
                         userAgent = resolved.userAgent,
                         cookies = resolved.cookies,
-                        deriveOriginIfMissing = allowDerivedOrigin
+                        deriveOriginIfMissing = allowDerivedOrigin,
+                        dropRefererInitially = dropReferer
                     )
                 }
             } else {
