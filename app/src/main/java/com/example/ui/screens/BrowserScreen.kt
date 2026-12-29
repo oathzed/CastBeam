@@ -19,6 +19,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -1513,6 +1515,23 @@ private fun createConfiguredWebView(
             },
             "CastBeamSniffer"
         )
+
+        // Inject unsandbox + stream sniffer at document_start in EVERY frame
+        // (top frame, cross-origin embeds, and nested player iframes) before HTML parses.
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(
+                    this,
+                    VideoStreamExtractor.UNSANDBOX_FAST_JAVASCRIPT,
+                    setOf("*")
+                )
+                WebViewCompat.addDocumentStartJavaScript(
+                    this,
+                    VideoStreamExtractor.SNIFFER_JAVASCRIPT,
+                    setOf("*")
+                )
+            }
+        }
 
         webChromeClient = object : WebChromeClient() {
             private var injectedAtProgressUrl: String? = null

@@ -977,14 +977,16 @@ object VideoStreamExtractor {
                   if (!cleaned || cleaned.indexOf('blob:') === 0 || cleaned.indexOf('data:') === 0) return;
                   var abs = new win.URL(cleaned, win.location.href).href;
                   if (abs.indexOf('http://') === 0 || abs.indexOf('https://') === 0) {
-                    window.CastBeamSniffer.onMediaUrl(
-                      abs,
-                      mime || '',
-                      doc.title || '',
-                      win.location.href || '',
-                      hint || '',
-                      posterOverride || getPoster()
-                    );
+                    if (window.CastBeamSniffer && window.CastBeamSniffer.onMediaUrl) {
+                      window.CastBeamSniffer.onMediaUrl(
+                        abs,
+                        mime || '',
+                        doc.title || '',
+                        win.location.href || '',
+                        hint || '',
+                        posterOverride || getPoster()
+                      );
+                    }
                   }
                 } catch (e) {}
               }
@@ -1317,57 +1319,74 @@ object VideoStreamExtractor {
                 }
               } catch (e) {}
               try {
-                var origSetAttr = win.Element && win.Element.prototype && win.Element.prototype.setAttribute;
-                if (origSetAttr) {
-                  win.Element.prototype.setAttribute = function(name, value) {
-                    try {
-                      if (this && this.tagName === 'IFRAME' && name && String(name).toLowerCase() === 'sandbox') {
-                        var curSrc = (this.getAttribute && this.getAttribute('src') || '').trim();
-                        if (isLikelyVideoIframe(this, curSrc, String(value || '').toLowerCase())) {
-                          return;
+                if (!win.__cbSandboxHooksInstalled) {
+                  win.__cbSandboxHooksInstalled = true;
+                  var origSetAttr = win.Element && win.Element.prototype && win.Element.prototype.setAttribute;
+                  if (origSetAttr) {
+                    win.Element.prototype.setAttribute = function(name, value) {
+                      try {
+                        if (this && this.tagName === 'IFRAME' && name && String(name).toLowerCase() === 'sandbox') {
+                          var curSrc = (this.getAttribute && this.getAttribute('src') || '').trim();
+                          if (isLikelyVideoIframe(this, curSrc, String(value || '').toLowerCase())) {
+                            return;
+                          }
                         }
-                      }
-                      if (this && (this.tagName === 'VIDEO' || this.tagName === 'SOURCE') &&
-                          name && /^(src|data-src|data-hls|data-stream|data-file|data-m3u8|data-mpd)$/i.test(name) && value) {
-                        report(String(value), '', '', '');
-                      }
-                    } catch (e) {}
-                    return origSetAttr.apply(this, arguments);
-                  };
-                }
-                var origSetAttrNS = win.Element && win.Element.prototype && win.Element.prototype.setAttributeNS;
-                if (origSetAttrNS) {
-                  win.Element.prototype.setAttributeNS = function(ns, name, value) {
-                    try {
-                      if (this && this.tagName === 'IFRAME' && name && String(name).toLowerCase() === 'sandbox') {
-                        var curSrcNs = (this.getAttribute && this.getAttribute('src') || '').trim();
-                        if (isLikelyVideoIframe(this, curSrcNs, String(value || '').toLowerCase())) {
-                          return;
+                        if (this && (this.tagName === 'VIDEO' || this.tagName === 'SOURCE') &&
+                            name && /^(src|data-src|data-hls|data-stream|data-file|data-m3u8|data-mpd)$/i.test(name) && value) {
+                          report(String(value), '', '', '');
                         }
-                      }
-                    } catch (e) {}
-                    return origSetAttrNS.apply(this, arguments);
-                  };
-                }
-                if (win.HTMLIFrameElement && win.Object && win.Object.defineProperty) {
-                  var noopSandboxList = {
-                    length: 0,
-                    value: '',
-                    add: function() {},
-                    remove: function() {},
-                    toggle: function() { return false; },
-                    replace: function() { return false; },
-                    contains: function() { return false; },
-                    supports: function() { return true; },
-                    item: function() { return null; },
-                    toString: function() { return ''; },
-                    forEach: function() {}
-                  };
-                  win.Object.defineProperty(win.HTMLIFrameElement.prototype, 'sandbox', {
-                    configurable: true,
-                    get: function() { return noopSandboxList; },
-                    set: function() {}
-                  });
+                      } catch (e) {}
+                      return origSetAttr.apply(this, arguments);
+                    };
+                  }
+                  var origSetAttrNS = win.Element && win.Element.prototype && win.Element.prototype.setAttributeNS;
+                  if (origSetAttrNS) {
+                    win.Element.prototype.setAttributeNS = function(ns, name, value) {
+                      try {
+                        if (this && this.tagName === 'IFRAME' && name && String(name).toLowerCase() === 'sandbox') {
+                          var curSrcNs = (this.getAttribute && this.getAttribute('src') || '').trim();
+                          if (isLikelyVideoIframe(this, curSrcNs, String(value || '').toLowerCase())) {
+                            return;
+                          }
+                        }
+                      } catch (e) {}
+                      return origSetAttrNS.apply(this, arguments);
+                    };
+                  }
+                  if (win.HTMLIFrameElement && win.Object && win.Object.defineProperty) {
+                    var noopSandboxList = {
+                      length: 0,
+                      value: '',
+                      add: function() {},
+                      remove: function() {},
+                      toggle: function() { return false; },
+                      replace: function() { return false; },
+                      contains: function() { return false; },
+                      supports: function() { return true; },
+                      item: function() { return null; },
+                      toString: function() { return ''; },
+                      forEach: function() {}
+                    };
+                    win.Object.defineProperty(win.HTMLIFrameElement.prototype, 'sandbox', {
+                      configurable: true,
+                      get: function() { return noopSandboxList; },
+                      set: function() {}
+                    });
+                  }
+                } else {
+                  var origSetAttrMedia = win.Element && win.Element.prototype && win.Element.prototype.setAttribute;
+                  if (origSetAttrMedia && !win.__cbMediaSetAttrInstalled) {
+                    win.__cbMediaSetAttrInstalled = true;
+                    win.Element.prototype.setAttribute = function(name, value) {
+                      try {
+                        if (this && (this.tagName === 'VIDEO' || this.tagName === 'SOURCE') &&
+                            name && /^(src|data-src|data-hls|data-stream|data-file|data-m3u8|data-mpd)$/i.test(name) && value) {
+                          report(String(value), '', '', '');
+                        }
+                      } catch (e) {}
+                      return origSetAttrMedia.apply(this, arguments);
+                    };
+                  }
                 }
               } catch (e) {}
 
@@ -1466,7 +1485,7 @@ object VideoStreamExtractor {
               function attachObserver() {
                 try {
                   if (win.__castbeamObsAttached) return;
-                  var target = doc.documentElement || doc.body;
+                  var target = doc || doc.documentElement || doc.body;
                   if (!target || !win.MutationObserver) return;
                   win.__castbeamObsAttached = true;
                   var observer = new win.MutationObserver(function() {
@@ -1478,18 +1497,16 @@ object VideoStreamExtractor {
                     childList: true,
                     subtree: true,
                     attributes: true,
-                    attributeFilter: ['src', 'data-src', 'data-hls', 'data-stream', 'data-file', 'data-m3u8', 'data-mpd', 'sandbox', 'allow', 'allowfullscreen']
+                    attributeFilter: ['src', 'srcdoc', 'data-src', 'data-hls', 'data-stream', 'data-file', 'data-m3u8', 'data-mpd', 'sandbox', 'allow', 'allowfullscreen']
                   });
                 } catch (e) {}
               }
               attachObserver();
-              if (!win.__castbeamObsAttached) {
-                doc.addEventListener('DOMContentLoaded', function() {
-                  attachObserver();
-                  unsandboxVideoIframes();
-                  scanAll();
-                }, true);
-              }
+              doc.addEventListener('DOMContentLoaded', function() {
+                attachObserver();
+                unsandboxVideoIframes();
+                scanAll();
+              }, true);
 
               // Fast burst so early/script-injected sandboxed iframes get replaced immediately
               var burstDelays = [30, 120, 300, 700, 1500];
@@ -1518,8 +1535,9 @@ object VideoStreamExtractor {
     """
 
     /**
-     * Ultra-lightweight script injected early on `onPageStarted` / `onProgressChanged`
-     * to strip `sandbox` from embedded video iframes before player anti-sandbox checks run.
+     * Ultra-lightweight script injected at `document_start` in EVERY frame (including nested
+     * cross-origin iframes via AndroidX WebKit) to strip `sandbox` from embedded video iframes
+     * before player HTML parses or anti-sandbox checks run.
      */
     val UNSANDBOX_FAST_JAVASCRIPT = """
         (function() {
@@ -1536,8 +1554,47 @@ object VideoStreamExtractor {
               }
               return true;
             }
-            if (!window.__cbFastUnsandboxHooks) {
-              window.__cbFastUnsandboxHooks = true;
+            function stripSandboxFromHtml(html) {
+              if (typeof html !== 'string') return html;
+              var lower = html.toLowerCase();
+              if (lower.indexOf('sandbox') === -1 || lower.indexOf('<iframe') === -1) return html;
+              return html.replace(/<iframe\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/gi, function(match, attrs) {
+                if (adRx.test(attrs) || metaBadRx.test(attrs)) return match;
+                var cleaned = attrs.replace(/\s+sandbox(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+))?(?=[\s/>]|$)/gi, '');
+                return '<iframe' + cleaned + '>';
+              });
+            }
+            function stripFrame(f) {
+              if (!f || f.tagName !== 'IFRAME') return;
+              if (!f.hasAttribute || !f.hasAttribute('sandbox')) return;
+              var src = (f.getAttribute('src') || '').trim();
+              var hasDoc = !!(f.hasAttribute('srcdoc') && (f.getAttribute('srcdoc') || '').length > 0);
+              if (!shouldStrip(f, src)) return;
+              f.removeAttribute('sandbox');
+              if (f.getAttribute('data-cb-unsandboxed') === '1') return;
+              if ((src || hasDoc) && f.parentNode) {
+                var fresh = document.createElement('iframe');
+                for (var a = 0; a < f.attributes.length; a++) {
+                  var at = f.attributes[a];
+                  if (at && at.name && at.name.toLowerCase() !== 'sandbox') {
+                    try { fresh.setAttribute(at.name, at.value); } catch (e) {}
+                  }
+                }
+                fresh.setAttribute('data-cb-unsandboxed', '1');
+                f.parentNode.replaceChild(fresh, f);
+              }
+            }
+            function sweep(root) {
+              try {
+                if (!root || !root.querySelectorAll) return;
+                var frames = root.querySelectorAll('iframe[sandbox]');
+                for (var i = 0; i < frames.length; i++) {
+                  stripFrame(frames[i]);
+                }
+              } catch (e) {}
+            }
+            if (!window.__cbSandboxHooksInstalled) {
+              window.__cbSandboxHooksInstalled = true;
               var origSet = Element.prototype.setAttribute;
               if (origSet) {
                 Element.prototype.setAttribute = function(n, v) {
@@ -1565,26 +1622,80 @@ object VideoStreamExtractor {
                 });
               }
             }
-            var frames = document.querySelectorAll('iframe[sandbox]');
-            for (var i = 0; i < frames.length; i++) {
-              var f = frames[i];
-              var src = (f.getAttribute && f.getAttribute('src') || '').trim();
-              var hasDoc = !!(f.hasAttribute && f.hasAttribute('srcdoc') && (f.getAttribute('srcdoc') || '').length > 0);
-              if (!shouldStrip(f, src)) continue;
-              f.removeAttribute('sandbox');
-              if (f.getAttribute('data-cb-unsandboxed') === '1') continue;
-              if ((src || hasDoc) && f.parentNode) {
-                var fresh = document.createElement('iframe');
-                for (var a = 0; a < f.attributes.length; a++) {
-                  var at = f.attributes[a];
-                  if (at && at.name && at.name.toLowerCase() !== 'sandbox') {
-                    try { fresh.setAttribute(at.name, at.value); } catch (e) {}
+            if (!window.__cbFastUnsandboxHooks) {
+              window.__cbFastUnsandboxHooks = true;
+              try {
+                if (window.Document && Document.prototype) {
+                  var origWrite = Document.prototype.write;
+                  if (origWrite) {
+                    Document.prototype.write = function() {
+                      var args = [];
+                      for (var wi = 0; wi < arguments.length; wi++) args.push(stripSandboxFromHtml(arguments[wi]));
+                      return origWrite.apply(this, args);
+                    };
+                  }
+                  var origWriteln = Document.prototype.writeln;
+                  if (origWriteln) {
+                    Document.prototype.writeln = function() {
+                      var args = [];
+                      for (var wl = 0; wl < arguments.length; wl++) args.push(stripSandboxFromHtml(arguments[wl]));
+                      return origWriteln.apply(this, args);
+                    };
                   }
                 }
-                fresh.setAttribute('data-cb-unsandboxed', '1');
-                f.parentNode.replaceChild(fresh, f);
-              }
+              } catch (e) {}
+              try {
+                if (window.Element && Element.prototype) {
+                  var origIns = Element.prototype.insertAdjacentHTML;
+                  if (origIns) {
+                    Element.prototype.insertAdjacentHTML = function(pos, html) {
+                      return origIns.call(this, pos, stripSandboxFromHtml(html));
+                    };
+                  }
+                  var innerDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+                  if (innerDesc && innerDesc.set) {
+                    Object.defineProperty(Element.prototype, 'innerHTML', {
+                      configurable: true,
+                      enumerable: innerDesc.enumerable,
+                      get: function() { return innerDesc.get.call(this); },
+                      set: function(val) { return innerDesc.set.call(this, stripSandboxFromHtml(val)); }
+                    });
+                  }
+                }
+              } catch (e) {}
+              try {
+                if (window.MutationObserver && document) {
+                  var obs = new MutationObserver(function(mutations) {
+                    for (var m = 0; m < mutations.length; m++) {
+                      var mut = mutations[m];
+                      if (mut.type === 'attributes' && mut.attributeName === 'sandbox') {
+                        stripFrame(mut.target);
+                      } else if (mut.addedNodes) {
+                        for (var n = 0; n < mut.addedNodes.length; n++) {
+                          var node = mut.addedNodes[n];
+                          if (!node) continue;
+                          if (node.tagName === 'IFRAME') {
+                            stripFrame(node);
+                          } else if (node.querySelectorAll) {
+                            sweep(node);
+                          }
+                        }
+                      }
+                    }
+                  });
+                  obs.observe(document, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['sandbox']
+                  });
+                }
+              } catch (e) {}
+              try {
+                document.addEventListener('DOMContentLoaded', function() { sweep(document); }, true);
+              } catch (e) {}
             }
+            sweep(document);
           } catch (e) {}
         })();
     """
