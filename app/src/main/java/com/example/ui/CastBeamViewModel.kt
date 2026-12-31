@@ -52,6 +52,7 @@ import com.example.vlc.ThemeMode
 import com.example.vlc.TranscodeQuality
 import com.example.vlc.UrlProbeResult
 import com.example.vlc.VideoStreamInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
@@ -1000,9 +1001,24 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
 
     private fun startBrowserStream(request: PendingCastHeaders, forceLocal: Boolean) {
         startStreamJob?.cancel()
+        pendingBrowserCast = null
+        // Show the cast player immediately so tapping Cast on a browser stream (especially
+        // tokenized/header-protected .m3u8 URLs) never looks frozen while resolving.
+        vlcEngine.beginOpeningStream(
+            title = request.title,
+            url = request.url,
+            extension = request.extension
+        )
+        _uiState.update {
+            it.copy(
+                showDevicePicker = false,
+                pendingCastAfterDeviceSelect = false,
+                showFullPlayer = true
+            )
+        }
         startStreamJob = viewModelScope.launch {
+            try {
             val rendererName = if (forceLocal) null else engineSnapshot.value.selectedRenderer?.displayName
-            pendingBrowserCast = null
 
             val resolved = StreamResolver.resolveBeforeCast(
                 url = request.url,
@@ -1019,13 +1035,6 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                     url = request.url,
                     message = resolved.errorMessage
                 )
-                _uiState.update {
-                    it.copy(
-                        showDevicePicker = false,
-                        pendingCastAfterDeviceSelect = false,
-                        showFullPlayer = true
-                    )
-                }
                 return@launch
             }
 
@@ -1212,12 +1221,20 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
                     probeResult = probe,
                     showDevicePicker = false,
                     pendingCastAfterDeviceSelect = false,
-                    showFullPlayer = true,
                     browserPauseVideoTrigger = if (!forceLocal && rendererName != null) {
                         it.browserPauseVideoTrigger + 1
                     } else {
                         it.browserPauseVideoTrigger
                     }
+                )
+            }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                vlcEngine.reportStreamError(
+                    title = request.title,
+                    url = request.url,
+                    message = t.message?.takeIf { it.isNotBlank() } ?: "Could not start stream."
                 )
             }
         }
@@ -1825,6 +1842,9 @@ class CastBeamViewModel(application: Application) : AndroidViewModel(application
     fun togglePlayPause() = vlcEngine.togglePlayPause()
 
     fun stopPlayback() {
+        startStreamJob?.cancel()
+        startStreamJob = null
+        pendingBrowserCast = null
         flushActivePlaybackProgress()
         vlcEngine.stopPlayback()
     }

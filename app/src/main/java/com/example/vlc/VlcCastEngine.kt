@@ -1991,6 +1991,39 @@ class VlcCastEngine(context: Context) {
         pendingTvOverlayNudgeRunnable = null
     }
 
+    fun beginOpeningStream(title: String?, url: String?, extension: String?) {
+        val cleanUrl = url?.takeIf { it.isNotBlank() } ?: return
+        val normalizedExt = extension.orEmpty().trim().lowercase(Locale.US)
+        playbackGeneration.incrementAndGet()
+        activeMediaGeneration = playbackGeneration.get()
+        userRequestedStop = false
+        cancelLiveReconnect()
+        cancelTvOverlayNudge()
+        stopPlaybackPoll()
+        cancelMetadataProbe()
+        _snapshot.update {
+            it.copy(
+                currentUrl = cleanUrl,
+                currentTitle = title?.takeIf { t -> t.isNotBlank() } ?: it.currentTitle ?: "Video Stream",
+                currentExtension = normalizedExt.uppercase(Locale.US),
+                isTranscodingActive = false,
+                phase = PlaybackPhase.OPENING,
+                bufferingPercent = 0f,
+                positionMs = 0L,
+                durationMs = 0L,
+                isSeekable = false,
+                isMetadataLoading = true,
+                isMetadataParsed = false,
+                isLiveStream = normalizedExt == "m3u8" || normalizedExt == "mpd",
+                audioTracks = emptyList(),
+                selectedAudioTrackId = -1,
+                subtitleTracks = emptyList(),
+                selectedSubtitleTrackId = -1,
+                lastErrorMessage = null
+            )
+        }
+    }
+
     fun reportStreamError(title: String?, url: String?, message: String) {
         _snapshot.update {
             it.copy(

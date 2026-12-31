@@ -20,9 +20,9 @@ object StreamResolver {
     private val client = OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .callTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
         .build()
 
     private val DIRECT_MEDIA_URL_REGEX = Regex(
@@ -389,15 +389,18 @@ object StreamResolver {
         cookies: String?
     ): HopOutcome {
         return try {
+            fun sanitizeHeader(value: String?): String? =
+                value?.replace("\r", "")?.replace("\n", "")?.trim()?.takeIf { it.isNotEmpty() }
+
             fun buildReq(includeOrigin: Boolean, includeReferer: Boolean): Request {
                 val builder = Request.Builder()
                     .url(url)
                     .header("Accept", "*/*")
                     .header("Accept-Language", "en-US,en;q=0.9")
-                if (includeReferer && !referer.isNullOrBlank()) builder.header("Referer", referer)
-                if (includeOrigin && !origin.isNullOrBlank()) builder.header("Origin", origin)
-                if (!userAgent.isNullOrBlank()) builder.header("User-Agent", userAgent)
-                if (!cookies.isNullOrBlank()) builder.header("Cookie", cookies)
+                if (includeReferer) sanitizeHeader(referer)?.let { builder.header("Referer", it) }
+                if (includeOrigin) sanitizeHeader(origin)?.let { builder.header("Origin", it) }
+                sanitizeHeader(userAgent)?.let { builder.header("User-Agent", it) }
+                sanitizeHeader(cookies)?.let { builder.header("Cookie", it) }
                 return builder.get().build()
             }
 
@@ -451,7 +454,7 @@ object StreamResolver {
                     contentType.isBlank() ||
                     contentType == "application/octet-stream"
 
-                val maxBytes = if (isTextLike) 131_072 else 4_096
+                val maxBytes = if (isTextLike) 32_768 else 4_096
                 val (bytes, len) = readUpTo(response, maxBytes)
                 val sig = VideoStreamExtractor.detectManifestOrMediaFormat(bytes, len)
 
